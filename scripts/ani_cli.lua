@@ -454,3 +454,10 @@ mp.add_key_binding(opts.key_history, "history", open_history)
 mp.add_key_binding(opts.key_episodes, "episodes", open_current_episodes)
 mp.add_key_binding(opts.key_next, "next", function() step_episode(1) end)
 mp.add_key_binding(opts.key_prev, "prev", function() step_episode(-1) end)
+mp.register_script_message("search", function(query)
+    if query and query ~= "" then
+        do_search(query)
+    else
+        open_search()
+    end
+end)

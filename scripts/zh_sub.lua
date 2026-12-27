@@ -3,19 +3,26 @@
 --   Ctrl+f  自动按当前标题与集数搜索中文字幕并弹出选择菜单
 --   Alt+f   手动输入关键词搜索中文字幕
 --
--- 数据源: 迅雷字幕库公开接口 + OpenSubtitles (复用 uosc 内置 ziggy-linux)
--- 依赖:   curl (可选: uosc/bin/ziggy-linux 用于 OpenSubtitles)
+-- 数据源: 迅雷字幕库公开接口 + SubDL + OpenSubtitles (复用 uosc 内置 ziggy-linux)
+-- 配置:   script-opts/zh_sub.conf (已加入 .gitignore 防止 api_key 泄露)
+-- 依赖:   curl, unzip (SubDL 解压), uosc/bin/ziggy-linux (OpenSubtitles)
 -- 调试:   mpv 播放时按 z / x 可微调主字幕延迟 (±0.042s)
 
 local mp = require("mp")
 local msg = require("mp.msg")
 local utils = require("mp.utils")
 local input = require("mp.input")
+local options = require("mp.options")
 
 local opts = {
     enable_xunlei = true,
     api_url = "https://api-shoulei-ssl.xunlei.com/oracle/subtitle?name=",
     user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    enable_subdl = true,
+    subdl_api_url = "https://api.subdl.com/api/v1/subtitles",
+    subdl_dl_base = "https://dl.subdl.com",
+    subdl_api_key = "",
+    subdl_languages = "ZH,ZH_BG",
     enable_opensubtitles = true,
     os_api_key = "b0rd16N0bp7DETMpO4pYZwIqmQkZbYQr",
     os_agent = "uosc v5.13.0",
@@ -28,6 +35,8 @@ local opts = {
     key_auto = "Ctrl+f",
     key_manual = "Alt+f",
 }
+
+options.read_options(opts, "zh_sub")
 
 local search_seq = 0
 
@@ -272,6 +281,107 @@ local function download_opensubtitles(item)
     end)
 end
 
+local function is_zip_file(path)
+    local f = io.open(path, "rb")
+    if not f then return false end
+    local magic = f:read(4) or ""
+    f:close()
+    return magic:sub(1, 2) == "PK"
+end
+
+local function extract_and_load_zip(zip_path, item)
+    local dir = zip_path:gsub("%.zip$", "") .. "_dir"
+    mp.command_native({
+        name = "subprocess",
+        playback_only = false,
+        args = { "rm", "-rf", dir },
+    })
+    local dir_ok, dir_err = ensure_dir(dir)
+    if not dir_ok then
+        osd("创建解压目录失败" .. (dir_err ~= "" and (": " .. dir_err) or ""), 4)
+        return
+    end
+    mp.command_native_async({
+        name = "subprocess",
+        playback_only = false,
+        capture_stdout = false,
+        capture_stderr = true,
+        args = { "unzip", "-o", "-q", zip_path, "-d", dir },
+    }, function(success, result)
+        if not success or not result or result.status ~= 0 then
+            local err = first_line(result and result.stderr)
+            msg.error("解压字幕包失败: " .. (err ~= "" and err or "unknown"))
+            osd("解压字幕包失败" .. (err ~= "" and ("\n" .. err) or ""), 5)
+            return
+        end
+        local find_res = mp.command_native({
+            name = "subprocess",
+            playback_only = false,
+            capture_stdout = true,
+            capture_stderr = true,
+            args = { "find", dir, "-type", "f" },
+        })
+        local candidates = {}
+        local ep_num = item.ep_num
+        local ep_pat = ep_num and string.format("[^%%d]0?%d[^%%d]", ep_num) or nil
+        local ep_pad = ep_num and string.format("%02d", ep_num) or nil
+        for line in ((find_res and find_res.stdout) or ""):gmatch("([^\r\n]+)") do
+            local ext = (line:match("%.([a-zA-Z0-9]+)$") or ""):lower()
+            if ext == "ass" or ext == "ssa" or ext == "srt" or ext == "vtt" then
+                local fname = line:match("([^/]+)$") or line
+                local padded = " " .. fname:lower() .. " "
+                local ep_score = 0
+                if ep_num then
+                    if padded:find("s%d+e0?" .. ep_num .. "[^%d]")
+                        or padded:find("ep?0?" .. ep_num .. "[^%d]")
+                        or padded:find("%[" .. ep_pad .. "%]")
+                        or (ep_pat and padded:find(ep_pat)) then
+                        ep_score = 1
+                    end
+                end
+                table.insert(candidates, {
+                    path = line,
+                    fname = fname,
+                    ext = ext,
+                    ep_score = ep_score,
+                    lrank = lang_rank(nil, fname),
+                    erank = ext_rank(ext),
+                })
+            end
+        end
+        if #candidates == 0 then
+            osd("压缩包内未找到 ass/srt/vtt 字幕", 4)
+            return
+        end
+        if #candidates == 1 then
+            local only = candidates[1]
+            load_sub_file(only.path, { name = only.fname }, "来自 SubDL")
+            return
+        end
+        table.sort(candidates, function(a, b)
+            if a.ep_score ~= b.ep_score then return a.ep_score > b.ep_score end
+            if a.lrank ~= b.lrank then return a.lrank < b.lrank end
+            if a.erank ~= b.erank then return a.erank < b.erank end
+            return a.fname < b.fname
+        end)
+        local display = {}
+        for i = 1, math.min(#candidates, 40) do
+            local c = candidates[i]
+            table.insert(display, string.format("[%s] %s", c.ext:upper(), c.fname))
+        end
+        input.select({
+            prompt = "选择压缩包内的字幕: ",
+            items = display,
+            submit = function(idx)
+                local chosen = idx and candidates[idx]
+                if chosen then
+                    load_sub_file(chosen.path, { name = chosen.fname }, "来自 SubDL")
+                end
+            end,
+        })
+    end)
+end
+
 local function download_and_load(item)
     local dir_ok, dir_err = ensure_dir(opts.sub_dir)
     if not dir_ok then
@@ -282,7 +392,8 @@ local function download_and_load(item)
         download_opensubtitles(item)
         return
     end
-    local target = safe_filename(item.url, item.ext)
+    local dl_ext = item.source == "subdl" and "zip" or item.ext
+    local target = safe_filename(item.url, dl_ext)
     osd("正在下载字幕…", 5)
     mp.command_native_async({
         name = "subprocess",
@@ -301,6 +412,14 @@ local function download_and_load(item)
             local err = first_line(result and result.stderr)
             msg.error("字幕下载失败: " .. (err ~= "" and err or "unknown"))
             osd("字幕下载失败" .. (err ~= "" and ("\n" .. err) or ""), 5)
+            return
+        end
+        if item.source == "subdl" or is_zip_file(target) then
+            if is_zip_file(target) then
+                extract_and_load_zip(target, item)
+            else
+                load_sub_file(target, item, "来自 SubDL")
+            end
             return
         end
         load_sub_file(target, item, nil)
@@ -430,6 +549,72 @@ local function os_lang_info(code)
     return code ~= "" and code or "中文", 4
 end
 
+local function split_query_episode(query)
+    local q = (query or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local title, ep = q:match("^(.-)%s+[Ee][Pp][Ii][Ss][Oo][Dd][Ee]%s+0*(%d+)$")
+    if not title then
+        title, ep = q:match("^(.-)%s+[Ee][Pp]?0*(%d+)$")
+    end
+    if not title then
+        title, ep = q:match("^(.-)%s+(%d+)$")
+    end
+    if title and ep and title ~= "" then
+        return title, tonumber(ep)
+    end
+    return q, nil
+end
+
+local function subdl_lang_info(code, lang_name, fname)
+    local low_c = (code or ""):lower()
+    local low_n = (lang_name or ""):lower()
+    local low_f = (fname or ""):lower()
+    if low_c == "zh_bg" or low_n:find("big5") or low_n:find("traditional")
+        or low_f:find("big5") or low_f:find("%.tc%.") or low_f:find("%.cht%.") or low_f:find("繁") then
+        return "繁体", 3
+    end
+    if low_c == "zh" or low_c == "zh_cn" or low_c == "zhs" or low_n:find("chinese") or low_n:find("simplified") then
+        return "简体", 1
+    end
+    return code ~= "" and code or "中文", 4
+end
+
+local function parse_subdl(raw_json, match_score, ep_num)
+    local out = {}
+    local data = utils.parse_json(raw_json)
+    if not data or not data.status or type(data.subtitles) ~= "table" then
+        return out
+    end
+    local seen = {}
+    for _, sub in ipairs(data.subtitles) do
+        local u = sub.url
+        if type(u) == "string" and u ~= "" then
+            if not u:match("^https?://") then
+                u = opts.subdl_dl_base .. (u:sub(1, 1) == "/" and u or ("/" .. u))
+            end
+            if not seen[u] then
+                seen[u] = true
+                local name = sub.release_name or sub.name or sub.file_name or "SubDL subtitle"
+                local extra_text = (sub.name or "") .. " " .. (sub.file_name or "")
+                local lang_tag, lrank = subdl_lang_info(sub.language, sub.lang_name, name)
+                table.insert(out, {
+                    source = "subdl",
+                    source_tag = "SubDL",
+                    source_rank = 2,
+                    name = name,
+                    url = u,
+                    ext = "zip",
+                    ep_num = ep_num,
+                    lang = lang_tag,
+                    score = match_score(name .. " " .. extra_text),
+                    lrank = lrank,
+                    erank = ext_rank("srt"),
+                })
+            end
+        end
+    end
+    return out
+end
+
 local function parse_opensubtitles(raw_json, match_score)
     local out = {}
     local data = utils.parse_json(raw_json)
@@ -449,7 +634,7 @@ local function parse_opensubtitles(raw_json, match_score)
             table.insert(out, {
                 source = "opensubtitles",
                 source_tag = "OS",
-                source_rank = 2,
+                source_rank = 3,
                 name = name,
                 file_id = file_id,
                 ext = "srt",
@@ -537,8 +722,11 @@ local function search_subs(query)
     end
 
     local use_xl = opts.enable_xunlei
+    local subdl_key = (opts.subdl_api_key or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local use_subdl = opts.enable_subdl and subdl_key ~= ""
     local use_os = opts.enable_opensubtitles
     if use_xl then pending = pending + 1 end
+    if use_subdl then pending = pending + 1 end
     if use_os then pending = pending + 1 end
 
     if pending == 0 then
@@ -569,6 +757,47 @@ local function search_subs(query)
                 return
             end
             finish_one(parse_xunlei(result.stdout or "", match_score), nil)
+        end)
+    end
+
+    if use_subdl then
+        local film_name, ep_num = split_query_episode(query)
+        local api = string.format(
+            "%s?api_key=%s&film_name=%s&languages=%s&subs_per_page=30",
+            opts.subdl_api_url,
+            url_encode(subdl_key),
+            url_encode(film_name),
+            url_encode(opts.subdl_languages or "ZH,ZH_BG")
+        )
+        if ep_num then
+            api = api .. "&episode_number=" .. tostring(ep_num)
+        end
+        mp.command_native_async({
+            name = "subprocess",
+            playback_only = false,
+            capture_stdout = true,
+            capture_stderr = true,
+            args = {
+                "curl", "-sS",
+                "-A", opts.user_agent,
+                "--max-time", tostring(opts.timeout),
+                api,
+            },
+        }, function(success, result)
+            if not success or not result or result.status ~= 0 then
+                local err = first_line(result and result.stderr)
+                msg.error("SubDL 搜索失败: " .. (err ~= "" and err or "unknown"))
+                finish_one(nil, "SubDL: " .. (err ~= "" and err or "请求失败"))
+                return
+            end
+            local parsed = utils.parse_json(result.stdout or "")
+            if not parsed or parsed.status == false then
+                local err = first_line(parsed and (parsed.error or parsed.message) or result.stdout)
+                msg.error("SubDL 接口错误: " .. (err ~= "" and err or "unknown"))
+                finish_one(nil, "SubDL: " .. (err ~= "" and err or "接口错误"))
+                return
+            end
+            finish_one(parse_subdl(result.stdout or "", match_score, ep_num), nil)
         end)
     end
 

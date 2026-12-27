@@ -1,10 +1,16 @@
 # Runtime history and state
 memo-history.jsonl
+bangumi-cache.json
+bangumi-state.json
 watch_later/
 cache/
 *.log
 *.tmp
 *.bak
+
+# Local secrets / tokens
+script-opts/bangumi.conf
+script-opts/zh_sub.conf
 
 # OS metadata
 .DS_Store
