@@ -1,0 +1,446 @@
+-- zh_sub.lua - 在 mpv 中一键搜索、下载并替换中文字幕
+-- 默认快捷键:
+--   Ctrl+f  自动按当前标题与集数搜索中文字幕并弹出选择菜单
+--   Alt+f   手动输入关键词搜索中文字幕
+--
+-- 数据源: 迅雷字幕库公开接口 (api-shoulei-ssl.xunlei.com/oracle/subtitle)
+-- 依赖:   curl (mpv v0.38+ 内置 mp.input 与 utils.parse_json)
+-- 调试:   mpv 播放时按 z / x 可微调主字幕延迟 (±0.042s)
+
+local mp = require("mp")
+local msg = require("mp.msg")
+local utils = require("mp.utils")
+local input = require("mp.input")
+
+local opts = {
+    api_url = "https://api-shoulei-ssl.xunlei.com/oracle/subtitle?name=",
+    user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    sub_dir = "/tmp/mpv-zh-sub",
+    max_results = 40,
+    timeout = 12,
+    -- 设为 true 时，加载新中文字幕后会移除之前的外挂字幕轨（如 miruro 的英文 .vtt）
+    replace_external = true,
+    key_auto = "Ctrl+f",
+    key_manual = "Alt+f",
+}
+
+local function osd(text, sec)
+    mp.osd_message("[zh_sub] " .. text, sec or 3)
+end
+
+local function url_encode(str)
+    return (str:gsub("([^%w%-_%.~])", function(c)
+        return string.format("%%%02X", string.byte(c))
+    end))
+end
+
+local function parse_query()
+    local title = mp.get_property("media-title") or mp.get_property("filename/no-ext") or ""
+    -- 去掉常见扩展名
+    local video_exts = {
+        mkv = true, mp4 = true, avi = true, webm = true,
+        mov = true, flv = true, ts = true, m4v = true, wmv = true,
+    }
+    local file_ext = title:match("%.([%w]+)$")
+    if file_ext and video_exts[file_ext:lower()] then
+        title = title:sub(1, -(#file_ext + 2))
+    end
+    -- 去掉方括号/圆括号标签 (如 [SubGroup] [1080p])，保留纯数字集数 (如 [03])
+    local non_ep_nums = { ["264"] = true, ["265"] = true, ["480"] = true, ["720"] = true, ["1080"] = true, ["2160"] = true }
+    title = title:gsub("%[(.-)%]", function(inner)
+        local digits = inner:match("^%s*(%d+)%s*$")
+        if digits and #digits <= 3 and not non_ep_nums[digits] then
+            return " " .. digits .. " "
+        end
+        return " "
+    end)
+    title = title:gsub("%b()", " ")
+
+    local function clean_text(s)
+        s = s:gsub("[%.%_]+", " "):gsub("%s+", " ")
+        return (s:gsub("^[%s%-:]+", ""):gsub("[%s%-:]+$", ""))
+    end
+
+    local name, ep
+
+    -- ani-cli 格式: "Steins;Gate Episode 3"
+    name, ep = title:match("^(.-)%s+[Ee][Pp][Ii][Ss][Oo][Dd][Ee]%s+(%d+)")
+    if not name then
+        -- 常见美剧/番剧格式: "Show.S01E03"
+        name, ep = title:match("^(.-)[%.%s_%-]+[Ss]%d+[Ee](%d+)")
+    end
+    if not name then
+        -- "Show EP03" / "Show E03"
+        name, ep = title:match("^(.-)[%.%s_%-]+[Ee][Pp]?(%d+)")
+    end
+    if not name then
+        -- "Show - 03"
+        name, ep = title:match("^(.-)%s+%-%s+(%d+)")
+    end
+
+    if name and ep then
+        name = clean_text(name)
+        local ep_num = tonumber(ep)
+        if ep_num then
+            return string.format("%s %02d", name, ep_num)
+        end
+        return name .. " " .. ep
+    end
+
+    return clean_text(title)
+end
+
+local function lang_rank(langs, fname)
+    local joined = ""
+    if type(langs) == "table" then
+        joined = table.concat(langs, " ")
+    end
+    local lower = (fname or ""):lower()
+    -- 简体优先，其次双语，其次繁体
+    if joined:find("简体") or lower:find("%.sc%.") or lower:find("%.chs%.") or lower:find("_sc") then
+        return 1
+    end
+    if joined:find("双语") or lower:find("chs&jpn") or lower:find("scjp") or lower:find("jpsc") then
+        return 2
+    end
+    if joined:find("繁体") or lower:find("%.tc%.") or lower:find("%.cht%.") then
+        return 3
+    end
+    return 4
+end
+
+local function ext_rank(ext)
+    ext = (ext or ""):lower()
+    if ext == "ass" or ext == "ssa" then return 1 end
+    if ext == "srt" then return 2 end
+    if ext == "vtt" then return 3 end
+    return 4
+end
+
+local function first_line(str)
+    if not str or str == "" then return "" end
+    local line = str:match("^%s*([^\r\n]+)") or ""
+    if #line > 100 then
+        line = line:sub(1, 97) .. "..."
+    end
+    return line
+end
+
+local function ensure_dir(dir)
+    local res = mp.command_native({
+        name = "subprocess",
+        playback_only = false,
+        capture_stderr = true,
+        args = { "mkdir", "-p", dir },
+    })
+    if not res or res.status ~= 0 then
+        local err = first_line(res and res.stderr)
+        msg.error("创建字幕目录失败: " .. (err ~= "" and err or "unknown"))
+        return false, err
+    end
+    return true
+end
+
+local function safe_filename(url, ext)
+    local hash = 0
+    for i = 1, #url do
+        hash = (hash * 31 + string.byte(url, i)) % 2147483647
+    end
+    local e = (ext or "ass"):lower():gsub("[^a-z0-9]", "")
+    if e == "" then e = "ass" end
+    return string.format("%s/sub_%d.%s", opts.sub_dir, hash, e)
+end
+
+local function is_valid_sub_file(path)
+    local f = io.open(path, "rb")
+    if not f then
+        return false, "文件不存在或无法读取"
+    end
+    local head = f:read(512) or ""
+    local size = f:seek("end") or 0
+    f:close()
+    if size == 0 then
+        return false, "下载的文件为空"
+    end
+    -- 去掉 UTF-8 BOM 和前导空白
+    local trimmed = head:gsub("^\239\187\191", ""):gsub("^%s+", "")
+    local lower_head = trimmed:lower()
+    if lower_head:match("^<!doctype%s+html") or lower_head:match("^<html") then
+        return false, "返回内容为 HTML 错误页"
+    end
+    if trimmed:sub(1, 1) == "{" and (lower_head:find('"error"') or lower_head:find('"code"') or lower_head:find('"message"')) then
+        return false, "返回内容为 JSON 错误信息"
+    end
+    return true
+end
+
+local function download_and_load(item)
+    local dir_ok, dir_err = ensure_dir(opts.sub_dir)
+    if not dir_ok then
+        osd("创建字幕目录失败" .. (dir_err ~= "" and (": " .. dir_err) or ""), 4)
+        return
+    end
+    local target = safe_filename(item.url, item.ext)
+    osd("正在下载字幕…", 5)
+    mp.command_native_async({
+        name = "subprocess",
+        playback_only = false,
+        capture_stdout = false,
+        capture_stderr = true,
+        args = {
+            "curl", "-fsSL",
+            "-A", opts.user_agent,
+            "--max-time", tostring(opts.timeout),
+            "-o", target,
+            item.url,
+        },
+    }, function(success, result)
+        if not success or not result or result.status ~= 0 then
+            local err = first_line(result and result.stderr)
+            msg.error("字幕下载失败: " .. (err ~= "" and err or "unknown"))
+            osd("字幕下载失败" .. (err ~= "" and ("\n" .. err) or ""), 5)
+            return
+        end
+
+        local valid, reason = is_valid_sub_file(target)
+        if not valid then
+            os.remove(target)
+            msg.error("字幕内容无效: " .. reason)
+            osd("字幕内容无效: " .. reason, 4)
+            return
+        end
+
+        local old_ids = {}
+        if opts.replace_external then
+            local tracks = mp.get_property_native("track-list") or {}
+            for _, tr in ipairs(tracks) do
+                if tr.type == "sub" and tr.external then
+                    table.insert(old_ids, tr.id)
+                end
+            end
+        end
+
+        local label = "[ZH] " .. (item.name or "subtitle")
+        local ok = mp.commandv("sub-add", target, "select", label)
+        if not ok then
+            osd("加载字幕失败", 4)
+            return
+        end
+
+        if opts.replace_external then
+            local new_sid = mp.get_property_number("sid")
+            if new_sid then
+                for _, id in ipairs(old_ids) do
+                    if id ~= new_sid then
+                        mp.commandv("sub-remove", id)
+                    end
+                end
+            else
+                msg.warn("无法获取新加载字幕的 sid，跳过移除旧外挂字幕")
+            end
+        end
+
+        osd("已加载字幕: " .. (item.name or target) .. "\n(按 z/x 微调延迟)", 4)
+    end)
+end
+
+local function escape_pattern(s)
+    return (s:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1"))
+end
+
+local function build_matcher(query)
+    local q = (query or ""):lower()
+    -- 归一化常见全角标点与空白
+    for _, ch in ipairs({ "；", "：", "，", "。", "（", "）", "【", "】", "　", "—", "–" }) do
+        q = q:gsub(ch, " ")
+    end
+    local tokens = {}
+    for tok in q:gmatch("[^%s%p]+") do
+        if tok ~= "" then
+            table.insert(tokens, tok)
+        end
+    end
+
+    local ep_tok = nil
+    local title_tokens = tokens
+    if #tokens >= 2 and tokens[#tokens]:match("^%d+$") then
+        ep_tok = tokens[#tokens]
+        title_tokens = {}
+        for i = 1, #tokens - 1 do
+            table.insert(title_tokens, tokens[i])
+        end
+    end
+
+    local phrase_pat = nil
+    if #title_tokens > 0 then
+        local escaped = {}
+        for i, tok in ipairs(title_tokens) do
+            escaped[i] = escape_pattern(tok)
+        end
+        phrase_pat = table.concat(escaped, "[%s%p_]-")
+        if title_tokens[#title_tokens]:match("^%d+$") then
+            phrase_pat = phrase_pat .. "[^%d]"
+        end
+    end
+
+    local ep_num_str = ep_tok and tostring(tonumber(ep_tok)) or nil
+    local ep_pat = ep_tok and ("[^%d]" .. escape_pattern(ep_tok) .. "[^%d]") or nil
+    local ep_num_pat = (ep_num_str and ep_num_str ~= ep_tok)
+        and ("[^%d]" .. escape_pattern(ep_num_str) .. "[^%d]") or nil
+
+    return function(fname)
+        local lower = (fname or ""):lower()
+        local padded = " " .. lower .. " "
+        local score = 0
+
+        if phrase_pat and padded:find(phrase_pat) then
+            score = score + 100
+        end
+
+        for _, tok in ipairs(title_tokens) do
+            if tok:match("^%d+$") then
+                if padded:find("[^%w]" .. escape_pattern(tok) .. "[^%w]") then
+                    score = score + 30
+                end
+            else
+                if lower:find(tok, 1, true) then
+                    score = score + 10
+                end
+            end
+        end
+
+        if ep_pat and (padded:find(ep_pat) or (ep_num_pat and padded:find(ep_num_pat))) then
+            score = score + 5
+        end
+
+        return score
+    end
+end
+
+local function parse_and_select(query, raw_json)
+    local data = utils.parse_json(raw_json)
+    if not data or type(data.data) ~= "table" or #data.data == 0 then
+        osd("未找到字幕: " .. query, 4)
+        return
+    end
+
+    local match_score = build_matcher(query)
+    local items = {}
+    local seen = {}
+    for _, it in ipairs(data.data) do
+        local u = it.url
+        local ext = (it.ext or ""):lower()
+        local path_only = type(u) == "string" and u:gsub("[?#].*$", "") or ""
+        local url_ext = path_only:match("%.([a-zA-Z0-9]+)$")
+        local resolved_ext = ext ~= "" and ext or (url_ext and url_ext:lower() or "")
+        if type(u) == "string" and u:match("^https?://") and not seen[u]
+            and (resolved_ext == "ass" or resolved_ext == "ssa" or resolved_ext == "srt" or resolved_ext == "vtt" or resolved_ext == "") then
+            seen[u] = true
+            local name = it.name or "未知字幕"
+            local langs = it.languages
+            local lang_tag = "中文"
+            if type(langs) == "table" and #langs > 0 then
+                lang_tag = table.concat(langs, "/")
+            end
+            table.insert(items, {
+                name = name,
+                url = u,
+                ext = resolved_ext ~= "" and resolved_ext or "ass",
+                lang = lang_tag,
+                score = match_score(name),
+                lrank = lang_rank(langs, name),
+                erank = ext_rank(resolved_ext),
+            })
+        end
+    end
+
+    if #items == 0 then
+        osd("未找到可用的 ass/srt/vtt 字幕", 4)
+        return
+    end
+
+    table.sort(items, function(a, b)
+        if a.score ~= b.score then return a.score > b.score end
+        if a.lrank ~= b.lrank then return a.lrank < b.lrank end
+        if a.erank ~= b.erank then return a.erank < b.erank end
+        return a.name < b.name
+    end)
+
+    local display = {}
+    local capped = {}
+    local seen_display = {}
+    for _, it in ipairs(items) do
+        local dedup_key = it.name:lower() .. "|" .. it.ext
+        if not seen_display[dedup_key] then
+            seen_display[dedup_key] = true
+            table.insert(capped, it)
+            table.insert(display, string.format("[%s][%s] %s", it.lang, it.ext:upper(), it.name))
+            if #capped >= opts.max_results then
+                break
+            end
+        end
+    end
+
+    input.select({
+        prompt = "选择中文字幕 (" .. query .. "): ",
+        items = display,
+        submit = function(idx)
+            if idx and capped[idx] then
+                download_and_load(capped[idx])
+            end
+        end,
+    })
+end
+
+local function search_subs(query)
+    if not query or query == "" then
+        osd("关键词为空", 3)
+        return
+    end
+    local api = opts.api_url .. url_encode(query)
+    osd("正在搜索字幕: " .. query, 5)
+    mp.command_native_async({
+        name = "subprocess",
+        playback_only = false,
+        capture_stdout = true,
+        capture_stderr = true,
+        args = {
+            "curl", "-fsSL",
+            "-A", opts.user_agent,
+            "--max-time", tostring(opts.timeout),
+            api,
+        },
+    }, function(success, result)
+        if not success or not result or result.status ~= 0 then
+            local err = first_line(result and result.stderr)
+            msg.error("搜索字幕失败: " .. (err ~= "" and err or "unknown"))
+            osd("搜索字幕失败" .. (err ~= "" and ("\n" .. err) or "（网络错误或超时）"), 5)
+            return
+        end
+        parse_and_select(query, result.stdout or "")
+    end)
+end
+
+local function auto_search()
+    local q = parse_query()
+    if q == "" then
+        osd("无法从标题提取关键词，请按 " .. opts.key_manual .. " 手动输入", 4)
+        return
+    end
+    search_subs(q)
+end
+
+local function manual_search()
+    local default_q = parse_query()
+    input.get({
+        prompt = "搜索中文字幕: ",
+        default_text = default_q,
+        submit = function(text)
+            input.terminate()
+            search_subs(text)
+        end,
+    })
+end
+
+mp.add_key_binding(opts.key_auto, "zh-sub-auto", auto_search)
+mp.add_key_binding(opts.key_manual, "zh-sub-manual", manual_search)

@@ -1,0 +1,11 @@
+# Runtime history and state
+memo-history.jsonl
+watch_later/
+cache/
+*.log
+*.tmp
+*.bak
+
+# OS metadata
+.DS_Store
+Thumbs.db
