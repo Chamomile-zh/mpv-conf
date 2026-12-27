@@ -3,8 +3,8 @@
 --   Ctrl+f  自动按当前标题与集数搜索中文字幕并弹出选择菜单
 --   Alt+f   手动输入关键词搜索中文字幕
 --
--- 数据源: 迅雷字幕库公开接口 (api-shoulei-ssl.xunlei.com/oracle/subtitle)
--- 依赖:   curl (mpv v0.38+ 内置 mp.input 与 utils.parse_json)
+-- 数据源: 迅雷字幕库公开接口 + OpenSubtitles (复用 uosc 内置 ziggy-linux)
+-- 依赖:   curl (可选: uosc/bin/ziggy-linux 用于 OpenSubtitles)
 -- 调试:   mpv 播放时按 z / x 可微调主字幕延迟 (±0.042s)
 
 local mp = require("mp")
@@ -13,8 +13,13 @@ local utils = require("mp.utils")
 local input = require("mp.input")
 
 local opts = {
+    enable_xunlei = true,
     api_url = "https://api-shoulei-ssl.xunlei.com/oracle/subtitle?name=",
     user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    enable_opensubtitles = true,
+    os_api_key = "b0rd16N0bp7DETMpO4pYZwIqmQkZbYQr",
+    os_agent = "uosc v5.13.0",
+    os_languages = "zh-cn,zh-tw",
     sub_dir = "/tmp/mpv-zh-sub",
     max_results = 40,
     timeout = 12,
@@ -23,6 +28,13 @@ local opts = {
     key_auto = "Ctrl+f",
     key_manual = "Alt+f",
 }
+
+local search_seq = 0
+
+local function get_ziggy_path()
+    return os.getenv("MPV_UOSC_ZIGGY")
+        or mp.command_native({ "expand-path", "~~/scripts/uosc/bin/ziggy-linux" })
+end
 
 local function osd(text, sec)
     mp.osd_message("[zh_sub] " .. text, sec or 3)
@@ -174,10 +186,100 @@ local function is_valid_sub_file(path)
     return true
 end
 
+local function load_sub_file(target, item, extra_osd)
+    local valid, reason = is_valid_sub_file(target)
+    if not valid then
+        os.remove(target)
+        msg.error("字幕内容无效: " .. reason)
+        osd("字幕内容无效: " .. reason, 4)
+        return
+    end
+
+    local old_ids = {}
+    if opts.replace_external then
+        local tracks = mp.get_property_native("track-list") or {}
+        for _, tr in ipairs(tracks) do
+            if tr.type == "sub" and tr.external then
+                table.insert(old_ids, tr.id)
+            end
+        end
+    end
+
+    local label = "[ZH] " .. (item.name or "subtitle")
+    local ok = mp.commandv("sub-add", target, "select", label)
+    if not ok then
+        osd("加载字幕失败", 4)
+        return
+    end
+
+    if opts.replace_external then
+        local new_sid = mp.get_property_number("sid")
+        if new_sid then
+            for _, id in ipairs(old_ids) do
+                if id ~= new_sid then
+                    mp.commandv("sub-remove", id)
+                end
+            end
+        else
+            msg.warn("无法获取新加载字幕的 sid，跳过移除旧外挂字幕")
+        end
+    end
+
+    local text = "已加载字幕: " .. (item.name or target)
+    if extra_osd and extra_osd ~= "" then
+        text = text .. "\n" .. extra_osd
+    end
+    osd(text .. "\n(按 z/x 微调延迟)", 4)
+end
+
+local function download_opensubtitles(item)
+    local ziggy = get_ziggy_path()
+    osd("正在从 OpenSubtitles 下载字幕…", 5)
+    mp.command_native_async({
+        name = "subprocess",
+        playback_only = false,
+        capture_stdout = true,
+        capture_stderr = true,
+        args = {
+            ziggy,
+            "download-subtitles",
+            "--api-key", opts.os_api_key,
+            "--agent", opts.os_agent,
+            "--file-id", tostring(item.file_id),
+            "--destination", opts.sub_dir,
+        },
+    }, function(success, result)
+        if not success or not result or result.status ~= 0 then
+            local err = first_line(result and (result.stderr ~= "" and result.stderr or result.stdout))
+            msg.error("OpenSubtitles 下载失败: " .. (err ~= "" and err or "unknown"))
+            osd("OpenSubtitles 下载失败" .. (err ~= "" and ("\n" .. err) or ""), 5)
+            return
+        end
+
+        local data = utils.parse_json(result.stdout or "")
+        if not data or data.error or type(data.file) ~= "string" then
+            local err = first_line(data and data.message or result.stdout)
+            msg.error("OpenSubtitles 响应异常: " .. (err ~= "" and err or "unknown"))
+            osd("OpenSubtitles 下载失败" .. (err ~= "" and ("\n" .. err) or ""), 5)
+            return
+        end
+
+        local extra = nil
+        if data.remaining ~= nil and data.total ~= nil then
+            extra = string.format("OpenSubtitles 今日剩余: %s/%s", tostring(data.remaining), tostring(data.total))
+        end
+        load_sub_file(data.file, item, extra)
+    end)
+end
+
 local function download_and_load(item)
     local dir_ok, dir_err = ensure_dir(opts.sub_dir)
     if not dir_ok then
         osd("创建字幕目录失败" .. (dir_err ~= "" and (": " .. dir_err) or ""), 4)
+        return
+    end
+    if item.source == "opensubtitles" then
+        download_opensubtitles(item)
         return
     end
     local target = safe_filename(item.url, item.ext)
@@ -201,46 +303,7 @@ local function download_and_load(item)
             osd("字幕下载失败" .. (err ~= "" and ("\n" .. err) or ""), 5)
             return
         end
-
-        local valid, reason = is_valid_sub_file(target)
-        if not valid then
-            os.remove(target)
-            msg.error("字幕内容无效: " .. reason)
-            osd("字幕内容无效: " .. reason, 4)
-            return
-        end
-
-        local old_ids = {}
-        if opts.replace_external then
-            local tracks = mp.get_property_native("track-list") or {}
-            for _, tr in ipairs(tracks) do
-                if tr.type == "sub" and tr.external then
-                    table.insert(old_ids, tr.id)
-                end
-            end
-        end
-
-        local label = "[ZH] " .. (item.name or "subtitle")
-        local ok = mp.commandv("sub-add", target, "select", label)
-        if not ok then
-            osd("加载字幕失败", 4)
-            return
-        end
-
-        if opts.replace_external then
-            local new_sid = mp.get_property_number("sid")
-            if new_sid then
-                for _, id in ipairs(old_ids) do
-                    if id ~= new_sid then
-                        mp.commandv("sub-remove", id)
-                    end
-                end
-            else
-                msg.warn("无法获取新加载字幕的 sid，跳过移除旧外挂字幕")
-            end
-        end
-
-        osd("已加载字幕: " .. (item.name or target) .. "\n(按 z/x 微调延迟)", 4)
+        load_sub_file(target, item, nil)
     end)
 end
 
@@ -317,15 +380,12 @@ local function build_matcher(query)
     end
 end
 
-local function parse_and_select(query, raw_json)
+local function parse_xunlei(raw_json, match_score)
+    local out = {}
     local data = utils.parse_json(raw_json)
-    if not data or type(data.data) ~= "table" or #data.data == 0 then
-        osd("未找到字幕: " .. query, 4)
-        return
+    if not data or type(data.data) ~= "table" then
+        return out
     end
-
-    local match_score = build_matcher(query)
-    local items = {}
     local seen = {}
     for _, it in ipairs(data.data) do
         local u = it.url
@@ -342,7 +402,10 @@ local function parse_and_select(query, raw_json)
             if type(langs) == "table" and #langs > 0 then
                 lang_tag = table.concat(langs, "/")
             end
-            table.insert(items, {
+            table.insert(out, {
+                source = "xunlei",
+                source_tag = "迅雷",
+                source_rank = 1,
                 name = name,
                 url = u,
                 ext = resolved_ext ~= "" and resolved_ext or "ass",
@@ -353,15 +416,67 @@ local function parse_and_select(query, raw_json)
             })
         end
     end
+    return out
+end
 
+local function os_lang_info(code)
+    local low = (code or ""):lower()
+    if low == "zh-cn" or low == "zh" or low == "zhs" then
+        return "简体", 1
+    end
+    if low == "zh-tw" or low == "zh-hk" or low == "zht" then
+        return "繁体", 3
+    end
+    return code ~= "" and code or "中文", 4
+end
+
+local function parse_opensubtitles(raw_json, match_score)
+    local out = {}
+    local data = utils.parse_json(raw_json)
+    if not data or data.error or type(data.data) ~= "table" then
+        return out
+    end
+    local seen = {}
+    for _, sub in ipairs(data.data) do
+        local attrs = sub and sub.attributes
+        local files = attrs and attrs.files
+        local file_id = type(files) == "table" and files[1] and files[1].file_id
+        if attrs and attrs.release and file_id and not seen[file_id] then
+            seen[file_id] = true
+            local name = attrs.release
+            local movie_name = attrs.feature_details and attrs.feature_details.movie_name or ""
+            local lang_tag, lrank = os_lang_info(attrs.language)
+            table.insert(out, {
+                source = "opensubtitles",
+                source_tag = "OS",
+                source_rank = 2,
+                name = name,
+                file_id = file_id,
+                ext = "srt",
+                lang = lang_tag,
+                score = match_score(name .. " " .. movie_name),
+                lrank = lrank,
+                erank = ext_rank("srt"),
+            })
+        end
+    end
+    return out
+end
+
+local function show_results(query, items, errors)
     if #items == 0 then
-        osd("未找到可用的 ass/srt/vtt 字幕", 4)
+        if errors and #errors > 0 then
+            osd("搜索字幕失败:\n" .. table.concat(errors, "\n"), 5)
+        else
+            osd("未找到字幕: " .. query, 4)
+        end
         return
     end
 
     table.sort(items, function(a, b)
         if a.score ~= b.score then return a.score > b.score end
         if a.lrank ~= b.lrank then return a.lrank < b.lrank end
+        if a.source_rank ~= b.source_rank then return a.source_rank < b.source_rank end
         if a.erank ~= b.erank then return a.erank < b.erank end
         return a.name < b.name
     end)
@@ -370,11 +485,12 @@ local function parse_and_select(query, raw_json)
     local capped = {}
     local seen_display = {}
     for _, it in ipairs(items) do
-        local dedup_key = it.name:lower() .. "|" .. it.ext
+        local dedup_key = it.name:lower() .. "|" .. it.ext .. (it.source == "opensubtitles" and ("|" .. it.lang) or "")
         if not seen_display[dedup_key] then
             seen_display[dedup_key] = true
             table.insert(capped, it)
-            table.insert(display, string.format("[%s][%s] %s", it.lang, it.ext:upper(), it.name))
+            local ext_label = it.source == "opensubtitles" and "SUB" or it.ext:upper()
+            table.insert(display, string.format("[%s][%s][%s] %s", it.source_tag, it.lang, ext_label, it.name))
             if #capped >= opts.max_results then
                 break
             end
@@ -397,28 +513,98 @@ local function search_subs(query)
         osd("关键词为空", 3)
         return
     end
-    local api = opts.api_url .. url_encode(query)
-    osd("正在搜索字幕: " .. query, 5)
-    mp.command_native_async({
-        name = "subprocess",
-        playback_only = false,
-        capture_stdout = true,
-        capture_stderr = true,
-        args = {
-            "curl", "-fsSL",
-            "-A", opts.user_agent,
-            "--max-time", tostring(opts.timeout),
-            api,
-        },
-    }, function(success, result)
-        if not success or not result or result.status ~= 0 then
-            local err = first_line(result and result.stderr)
-            msg.error("搜索字幕失败: " .. (err ~= "" and err or "unknown"))
-            osd("搜索字幕失败" .. (err ~= "" and ("\n" .. err) or "（网络错误或超时）"), 5)
-            return
+    search_seq = search_seq + 1
+    local my_seq = search_seq
+    local match_score = build_matcher(query)
+    local all_items = {}
+    local errors = {}
+    local pending = 0
+
+    local function finish_one(items, err_msg)
+        if my_seq ~= search_seq then return end
+        if items then
+            for _, it in ipairs(items) do
+                table.insert(all_items, it)
+            end
         end
-        parse_and_select(query, result.stdout or "")
-    end)
+        if err_msg and err_msg ~= "" then
+            table.insert(errors, err_msg)
+        end
+        pending = pending - 1
+        if pending == 0 then
+            show_results(query, all_items, errors)
+        end
+    end
+
+    local use_xl = opts.enable_xunlei
+    local use_os = opts.enable_opensubtitles
+    if use_xl then pending = pending + 1 end
+    if use_os then pending = pending + 1 end
+
+    if pending == 0 then
+        osd("未启用任何字幕源", 3)
+        return
+    end
+
+    osd("正在搜索字幕: " .. query, 5)
+
+    if use_xl then
+        local api = opts.api_url .. url_encode(query)
+        mp.command_native_async({
+            name = "subprocess",
+            playback_only = false,
+            capture_stdout = true,
+            capture_stderr = true,
+            args = {
+                "curl", "-fsSL",
+                "-A", opts.user_agent,
+                "--max-time", tostring(opts.timeout),
+                api,
+            },
+        }, function(success, result)
+            if not success or not result or result.status ~= 0 then
+                local err = first_line(result and result.stderr)
+                msg.error("迅雷搜索失败: " .. (err ~= "" and err or "unknown"))
+                finish_one(nil, "迅雷: " .. (err ~= "" and err or "请求失败"))
+                return
+            end
+            finish_one(parse_xunlei(result.stdout or "", match_score), nil)
+        end)
+    end
+
+    if use_os then
+        local ziggy = get_ziggy_path()
+        mp.command_native_async({
+            name = "subprocess",
+            playback_only = false,
+            capture_stdout = true,
+            capture_stderr = true,
+            args = {
+                ziggy,
+                "search-subtitles",
+                "--api-key", opts.os_api_key,
+                "--agent", opts.os_agent,
+                "--languages", opts.os_languages,
+                "--page", "1",
+                "--query", query,
+            },
+        }, function(success, result)
+            if not success or not result or result.status ~= 0 then
+                local err = first_line(result and (result.stderr ~= "" and result.stderr or result.stdout))
+                msg.error("OpenSubtitles 搜索失败: " .. (err ~= "" and err or "unknown"))
+                finish_one(nil, "OpenSubtitles: " .. (err ~= "" and err or "请求失败"))
+                return
+            end
+            local parsed = utils.parse_json(result.stdout or "")
+            if parsed and parsed.error then
+                local err = first_line(parsed.message)
+                msg.error("OpenSubtitles 接口错误: " .. (err ~= "" and err or "unknown"))
+                finish_one(nil, "OpenSubtitles: " .. (err ~= "" and err or "接口错误"))
+                return
+            end
+            finish_one(parse_opensubtitles(result.stdout or "", match_score), nil)
+        end)
+    end
 end
 
 local function auto_search()
