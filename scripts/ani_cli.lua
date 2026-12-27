@@ -343,11 +343,20 @@ end
 local function open_search()
     input.get({
         prompt = "搜索番剧 (ani-cli): ",
+        default_text = "",
         submit = function(text)
             input.terminate()
             do_search(text)
         end,
     })
+end
+
+-- 等按键松开再打开输入框，避免 Ctrl+a 按下瞬间把字符 'a' 误输入进去
+local function on_search_binding(event)
+    if event and event.event ~= "up" and event.event ~= "press" then
+        return
+    end
+    mp.add_timeout(0.02, open_search)
 end
 
 local function open_history()
@@ -440,7 +449,7 @@ local function step_episode(delta)
     play_episode(state.anime_id, state.anime_title, state.ep_list, target_ep)
 end
 
-mp.add_key_binding(opts.key_search, "search", open_search)
+mp.add_key_binding(opts.key_search, "search", on_search_binding, { complex = true })
 mp.add_key_binding(opts.key_history, "history", open_history)
 mp.add_key_binding(opts.key_episodes, "episodes", open_current_episodes)
 mp.add_key_binding(opts.key_next, "next", function() step_episode(1) end)

@@ -23,8 +23,8 @@ local opts = {
     sub_dir = "/tmp/mpv-zh-sub",
     max_results = 40,
     timeout = 12,
-    -- 设为 true 时，加载新中文字幕后会移除之前的外挂字幕轨（如 miruro 的英文 .vtt）
-    replace_external = true,
+    -- 设为 true 时，加载新中文字幕后只移除之前由 zh_sub 加载的 [ZH] 轨，保留原外挂字幕（如英文 .vtt）
+    replace_zh_only = true,
     key_auto = "Ctrl+f",
     key_manual = "Alt+f",
 }
@@ -195,12 +195,12 @@ local function load_sub_file(target, item, extra_osd)
         return
     end
 
-    local old_ids = {}
-    if opts.replace_external then
+    local old_zh_ids = {}
+    if opts.replace_zh_only then
         local tracks = mp.get_property_native("track-list") or {}
         for _, tr in ipairs(tracks) do
-            if tr.type == "sub" and tr.external then
-                table.insert(old_ids, tr.id)
+            if tr.type == "sub" and tr.external and type(tr.title) == "string" and tr.title:sub(1, 5) == "[ZH] " then
+                table.insert(old_zh_ids, tr.id)
             end
         end
     end
@@ -212,16 +212,16 @@ local function load_sub_file(target, item, extra_osd)
         return
     end
 
-    if opts.replace_external then
+    if opts.replace_zh_only then
         local new_sid = mp.get_property_number("sid")
         if new_sid then
-            for _, id in ipairs(old_ids) do
+            for _, id in ipairs(old_zh_ids) do
                 if id ~= new_sid then
                     mp.commandv("sub-remove", id)
                 end
             end
         else
-            msg.warn("无法获取新加载字幕的 sid，跳过移除旧外挂字幕")
+            msg.warn("无法获取新加载字幕的 sid，跳过移除旧 [ZH] 字幕")
         end
     end
 
@@ -229,7 +229,7 @@ local function load_sub_file(target, item, extra_osd)
     if extra_osd and extra_osd ~= "" then
         text = text .. "\n" .. extra_osd
     end
-    osd(text .. "\n(按 z/x 微调延迟)", 4)
+    osd(text .. "\n(按 j 切换字幕轨，z/x 微调延迟)", 4)
 end
 
 local function download_opensubtitles(item)
@@ -628,5 +628,13 @@ local function manual_search()
     })
 end
 
+-- 等按键松开再打开输入框，避免 Alt+f 按下瞬间把字符 'f' 误输入进去
+local function on_manual_binding(event)
+    if event and event.event ~= "up" and event.event ~= "press" then
+        return
+    end
+    mp.add_timeout(0.02, manual_search)
+end
+
 mp.add_key_binding(opts.key_auto, "zh-sub-auto", auto_search)
-mp.add_key_binding(opts.key_manual, "zh-sub-manual", manual_search)
+mp.add_key_binding(opts.key_manual, "zh-sub-manual", on_manual_binding, { complex = true })
