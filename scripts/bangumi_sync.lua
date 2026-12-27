@@ -322,6 +322,66 @@ local function normalize_key(name)
     return trim(k)
 end
 
+-- 用于跨源别名匹配（更宽松，不改动既有 normalize_key 键以保留旧缓存兼容）
+local function loose_key(name)
+    local k = (name or ""):lower()
+    for _, ch in ipairs({ ";", "；", ":", "：", "，", "。", "！", "!", "？", "?", "·", "・", "（", "）", "【", "】", "　", "—", "–", "-", "~", "～", "'", "\"" }) do
+        k = k:gsub(ch, " ")
+    end
+    -- 去掉中文/日文常见括号标注与季数/画质后缀词（仅在独立出现或结尾时）
+    for _, tag in ipairs({ "无修版", "无修", "日语版", "日语", "国语版", "国语", "中字", "简体", "繁体", "双语", "bd", "tv", "uncensored" }) do
+        k = k:gsub("%s+" .. tag .. "$", "")
+    end
+    k = k:gsub("[%s%.%_]+", "")
+    return k
+end
+
+-- 读取 ani_cli.lua 写入的当前源 ID；校验 media_title 防止本地文件误用旧值
+local function get_current_source_id()
+    local sid = mp.get_property("user-data/ani_cli/source_id")
+    local mt = mp.get_property("user-data/ani_cli/media_title")
+    local cur = mp.get_property("media-title")
+    if sid and sid ~= "" and mt and mt ~= "" and cur == mt then
+        return sid
+    end
+    return nil
+end
+
+local function lookup_binding(cache, show_name, source_id)
+    if type(cache) ~= "table" then return nil, nil end
+    -- 1. 源 ID 精确绑定优先 (id:xf:123 / id:al:456 ...)
+    if source_id and source_id ~= "" then
+        local by_id = cache["id:" .. source_id]
+        if type(by_id) == "table" and by_id.subject_id then
+            return by_id, "source_id"
+        end
+    end
+    -- 2. 标题精确匹配（兼容既有 bangumi-cache.json）
+    if show_name and show_name ~= "" then
+        local by_title = cache[normalize_key(show_name)]
+        if type(by_title) == "table" and by_title.subject_id then
+            return by_title, "title"
+        end
+        -- 3. 跨源宽松匹配（复用已绑定条目的日文原名/中文名/旧标题）
+        local lk = loose_key(show_name)
+        if #lk >= 2 then
+            for k, entry in pairs(cache) do
+                if type(entry) == "table" and entry.subject_id then
+                    local cand_cn = loose_key(entry.name_cn)
+                    local cand_jp = loose_key(entry.name)
+                    local cand_k = (type(k) == "string" and k:sub(1, 3) ~= "id:") and loose_key(k) or ""
+                    if (cand_cn ~= "" and cand_cn == lk)
+                        or (cand_jp ~= "" and cand_jp == lk)
+                        or (cand_k ~= "" and cand_k == lk) then
+                        return entry, "alias"
+                    end
+                end
+            end
+        end
+    end
+    return nil, nil
+end
+
 local function parse_media()
     local title = mp.get_property("media-title") or mp.get_property("filename/no-ext") or ""
     local video_exts = {
@@ -560,9 +620,9 @@ local function sync_episode(is_auto)
         return
     end
 
-    local key = normalize_key(show_name)
+    local source_id = get_current_source_id()
     local cache = load_cache()
-    local entry = cache[key]
+    local entry = lookup_binding(cache, show_name, source_id)
     if not entry or not entry.subject_id then
         if not is_auto then
             osd("尚未绑定 Bangumi 条目，请先按 " .. opts.key_bind .. " 搜索绑定", 4)
@@ -646,7 +706,7 @@ local function sync_episode(is_auto)
     end)
 end
 
-local function search_and_bind(query, bind_key)
+local function search_and_bind(query, bind_key, bind_source_id)
     query = trim(query)
     if query == "" then
         osd("关键词为空", 3)
@@ -703,13 +763,19 @@ local function search_and_bind(query, bind_key)
                 local chosen = idx and items[idx]
                 if not chosen then return end
                 local cache = load_cache()
-                cache[bind_key] = chosen
+                if bind_key and bind_key ~= "" then
+                    cache[bind_key] = chosen
+                end
+                if bind_source_id and bind_source_id ~= "" then
+                    cache["id:" .. bind_source_id] = chosen
+                end
                 if save_cache(cache) then
                     state.ep_cache[chosen.subject_id] = nil
                     state.hinted_unbound = false
                     state.auto_failed = false
                     state.synced = false
-                    osd(string.format("已绑定: %s (ID:%d)\n(后续集数将自动同步，按 %s 可立即同步)", display_subject_name(chosen), chosen.subject_id, opts.key_sync), 5)
+                    local extra = (bind_source_id and bind_source_id ~= "") and (" [源ID: " .. bind_source_id .. "]") or ""
+                    osd(string.format("已绑定: %s (ID:%d)%s\n(后续集数将自动同步，按 %s 可立即同步)", display_subject_name(chosen), chosen.subject_id, extra, opts.key_sync), 5)
                 else
                     osd("保存绑定缓存失败", 4)
                 end
@@ -725,12 +791,13 @@ local function open_bind()
         return
     end
     local bind_key = normalize_key(show_name)
+    local bind_source_id = get_current_source_id()
     input.get({
         prompt = "搜索 Bangumi 条目: ",
         default_text = show_name,
         submit = function(text)
             input.terminate()
-            search_and_bind(text, bind_key)
+            search_and_bind(text, bind_key, bind_source_id)
         end,
     })
 end
@@ -749,15 +816,20 @@ local function show_status()
         osd("当前未加载视频", 3)
         return
     end
-    local key = normalize_key(show_name)
+    local source_id = get_current_source_id()
     local cache = load_cache()
-    local entry = cache[key]
+    local entry, match_kind = lookup_binding(cache, show_name, source_id)
+    local kind_labels = { source_id = "源ID精确", title = "标题匹配", alias = "跨源别名" }
     local lines = {
         "识别标题: " .. show_name .. (ep_num and ("  第 " .. tostring(ep_num) .. " 集") or " (未识别集数)"),
         "Token: " .. (is_valid_token() and "已配置" or "未配置"),
     }
+    if source_id then
+        table.insert(lines, "当前源ID: " .. source_id)
+    end
     if entry and entry.subject_id then
-        table.insert(lines, string.format("绑定条目: %s (ID:%d)", display_subject_name(entry), entry.subject_id))
+        local mtag = match_kind and kind_labels[match_kind] or "已绑定"
+        table.insert(lines, string.format("绑定条目: %s (ID:%d · %s)", display_subject_name(entry), entry.subject_id, mtag))
         table.insert(lines, "同步状态: " .. (state.synced and "已同步看过" or (state.syncing and "同步中…" or "未同步")))
     else
         table.insert(lines, "绑定条目: 未绑定 (按 " .. opts.key_bind .. " 绑定)")
@@ -852,7 +924,7 @@ end
 local function get_bound_subject_id()
     local show_name, _ = parse_media()
     if show_name == "" then return nil end
-    local entry = load_cache()[normalize_key(show_name)]
+    local entry = lookup_binding(load_cache(), show_name, get_current_source_id())
     return entry and entry.subject_id or nil
 end
 

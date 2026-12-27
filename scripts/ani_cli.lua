@@ -1,12 +1,16 @@
--- ani_cli.lua - 在 mpv 内直接调用 ani-cli (miruro) 搜番、选集、切集与续播
+-- ani_cli.lua - 在 mpv 内直接调用多源 ani-cli 搜番、选集、切集与续播
 -- 特点:
---   - 纯 mpv 内置 mp.input 菜单，无需终端或 rofi/dmenu
---   - 动态复用 /usr/bin/ani-cli 内部函数 (不修改 ani-cli 本体，升级自动跟随)
+--   - 优先复用 ~/thridparty/ani-cli/ani-cli (支持稀饭/叽哔/七色/樱花/Miruro 五源)
+--   - 使用 uosc 分源 Tab 面板并行流式搜索，支持按源单独设置最大显示条数
 --   - 播放时自动设置 force-media-title，无缝配合 zh_sub.lua (Ctrl+f 搜中文字幕)
+--   - 播放时写入 user-data/ani_cli/source_id，配合 bangumi_sync.lua 实现精确双键绑定
 --   - 播放时同步写入 ani-cli 历史文件 (~/.local/state/ani-cli/ani-hsts)
 --
--- 默认快捷键 (需在 input.conf 中显式绑定，已避开现有键位):
---   Ctrl+a   搜索番剧
+-- 配置: script-opts/ani_cli.conf (可选)
+-- 依赖: jq, base64, curl, uosc
+--
+-- 默认快捷键 (需在 input.conf 中显式绑定):
+--   Ctrl+a   搜索番剧 (分源 Tab)
 --   Alt+a    从 ani-cli 历史续播
 --   Alt+e    重选当前番剧的集数
 --   Alt+]    播放下一集
@@ -16,12 +20,26 @@ local mp = require("mp")
 local msg = require("mp.msg")
 local utils = require("mp.utils")
 local input = require("mp.input")
+local options = require("mp.options")
 
 local opts = {
-    ani_cli_bin = os.getenv("ANI_CLI_BIN") or "ani-cli",
-    mode = os.getenv("ANI_CLI_MODE") or "sub",       -- sub / dub
+    ani_cli_bin = os.getenv("ANI_CLI_BIN") or "/home/rui/thridparty/ani-cli/ani-cli",
+    mode = os.getenv("ANI_CLI_MODE") or "sub",        -- sub / dub (miruro)
     quality = os.getenv("ANI_CLI_QUALITY") or "best", -- best / worst / 1080p / 720p ...
     update_history = true,
+    enable_xifan = true,
+    enable_jibi = true,
+    enable_7sefun = true,
+    enable_yinghua = true,
+    enable_miruro = true,
+    -- 每个来源 Tab 默认最大显示结果数（设 0 时回退使用 max_results）
+    max_results = 15,
+    max_results_all = 0,
+    max_results_xifan = 0,
+    max_results_jibi = 0,
+    max_results_7sefun = 0,
+    max_results_yinghua = 0,
+    max_results_miruro = 0,
     key_search = "Ctrl+a",
     key_history = "Alt+a",
     key_episodes = "Alt+e",
@@ -29,13 +47,56 @@ local opts = {
     key_prev = "Alt+[",
 }
 
+options.read_options(opts, "ani_cli")
+
+local MENU_TYPE = "ani_cli_search"
+
+local SOURCE_DEFS = {
+    { id = "xifan", label = "稀饭", short = "稀饭", badge = "稀饭", enable_opt = "enable_xifan", limit_opt = "max_results_xifan" },
+    { id = "jibi", label = "叽哔", short = "叽哔", badge = "叽哔", enable_opt = "enable_jibi", limit_opt = "max_results_jibi" },
+    { id = "7sefun", label = "七色", short = "七色", badge = "七色", enable_opt = "enable_7sefun", limit_opt = "max_results_7sefun" },
+    { id = "yinghua", label = "樱花", short = "樱花", badge = "樱花", enable_opt = "enable_yinghua", limit_opt = "max_results_yinghua" },
+    { id = "miruro", label = "Miruro", short = "Miru", badge = "Miru", enable_opt = "enable_miruro", limit_opt = "max_results_miruro" },
+}
+
+local SOURCE_BY_ID = {}
+for _, def in ipairs(SOURCE_DEFS) do
+    SOURCE_BY_ID[def.id] = def
+end
+
 local state = {
     anime_id = nil,
     anime_title = nil,
     ep_list = {},
     ep_no = nil,
-    req_seq = 0,
+    op_seq = 0,
+    search_seq = 0,
 }
+
+local ui = {
+    open = false,
+    query = "",
+    active_tab = "all",
+    tabs = {},
+    sources = {},
+    view_items = {},
+}
+
+local render_search_menu
+
+local function close_search_menu()
+    ui.open = false
+    mp.commandv("script-message-to", "uosc", "close-menu", MENU_TYPE)
+end
+
+local function reopen_search_menu_after_fail(my_op_seq)
+    if #ui.tabs == 0 then return end
+    mp.add_timeout(0.25, function()
+        if not ui.open and my_op_seq == state.op_seq and #ui.tabs > 0 then
+            render_search_menu(true)
+        end
+    end)
+end
 
 -- 通过 sh 动态加载 ani-cli "# MAIN" 之前的纯函数定义，所有参数均通过 $1..$N 传递避免注入与转义问题
 local HELPER_SH = [[
@@ -45,16 +106,34 @@ shift
 ani_bin="$1"
 shift
 
-if ! command -v "$ani_bin" >/dev/null 2>&1; then
-    if [ -x /usr/bin/ani-cli ]; then
-        ani_bin=/usr/bin/ani-cli
-    else
-        echo "ani-cli not found" >&2
-        exit 127
+resolve_bin() {
+    case "$1" in
+        \~/*) cand="$HOME/${1#\~/}" ;;
+        *) cand="$1" ;;
+    esac
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+        printf '%s' "$cand"
+        return 0
     fi
-else
-    ani_bin="$(command -v "$ani_bin")"
-fi
+    if command -v "$cand" >/dev/null 2>&1; then
+        command -v "$cand"
+        return 0
+    fi
+    if [ -x "$HOME/thridparty/ani-cli/ani-cli" ]; then
+        printf '%s' "$HOME/thridparty/ani-cli/ani-cli"
+        return 0
+    fi
+    if [ -x /usr/bin/ani-cli ]; then
+        printf '%s' "/usr/bin/ani-cli"
+        return 0
+    fi
+    return 1
+}
+
+ani_bin="$(resolve_bin "$ani_bin")" || {
+    echo "ani-cli not found" >&2
+    exit 127
+}
 
 # 仅加载 # MAIN 之前的函数定义，无交互副作用
 funcs="$(sed '/^# MAIN$/,$d' "$ani_bin")"
@@ -65,18 +144,64 @@ fi
 eval "$funcs"
 
 miruro_base="${ANI_CLI_MIRURO_BASE:-https://miruro.cx}"
+xifan_base="https://next.xifanacg.com"
+xifan_api="https://api.xifanacg.com"
+xifan_key="sb_publishable_OBIVAWACIX6lPXrO98_z24_HcsmalkA"
+jibi_base="https://www.jibi.cc"
+sefun_base="https://www.7sefun.top"
+yinghua_base="https://www.yinghua2.com"
+menu_header=""
+_srch_tmp=""
+xifan_ep_map=""
+xifan_source_id=""
+sefun_sid=""
+yinghua_sids=""
 agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 curl_exe=$(dep_ch_failover "curl_firefox135,curl_chrome136,curl_chrome116,curl_ff117,curl") || die "Program curl not found"
 hist_dir="${ANI_CLI_HIST_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ani-cli}"
 histfile="$hist_dir/ani-hsts"
 
+has_fn() {
+    command -v "$1" >/dev/null 2>&1
+}
+
 case "$cmd" in
     search)
-        q="$(printf '%s' "$1" | sed 's| |+|g')"
-        miruro_search "$q"
+        provider="$1"
+        raw_q="$2"
+        case "$provider" in
+            miruro)
+                q="$(printf '%s' "$raw_q" | sed 's| |+|g')"
+                miruro_search "$q"
+                ;;
+            xifan)
+                has_fn xifan_search || die "当前 ani-cli 不支持 xifan"
+                xifan_search "$raw_q"
+                ;;
+            jibi)
+                has_fn jibi_search || die "当前 ani-cli 不支持 jibi"
+                jibi_search "$raw_q"
+                ;;
+            7sefun)
+                has_fn sefun_search || die "当前 ani-cli 不支持 7sefun"
+                sefun_search "$raw_q"
+                ;;
+            yinghua)
+                has_fn yinghua_search || die "当前 ani-cli 不支持 yinghua"
+                yinghua_search "$raw_q"
+                ;;
+            *)
+                die "Unknown provider: $provider"
+                ;;
+        esac
         ;;
     episodes)
-        miruro_episodes "$1"
+        anime_id="$1"
+        if has_fn provider_episodes; then
+            provider_episodes "$anime_id"
+        else
+            miruro_episodes "$anime_id"
+        fi
         ;;
     play)
         anime_id="$1"
@@ -85,8 +210,21 @@ case "$cmd" in
         quality="$4"
         anime_title="$5"
         do_hist="$6"
-        ep_list="$(miruro_episodes "$anime_id")" || exit 1
-        miruro_media "$ep_no" "$mode" || die "No sources found for $mode!"
+        if has_fn provider_for_id; then
+            provider="$(provider_for_id "$anime_id")"
+        else
+            provider="miruro"
+        fi
+        if has_fn provider_episodes; then
+            ep_list="$(provider_episodes "$anime_id")" || exit 1
+        else
+            ep_list="$(miruro_episodes "$anime_id")" || exit 1
+        fi
+        if has_fn provider_media; then
+            provider_media "$ep_no" "$mode" || die "No sources found for $provider ($mode)!"
+        else
+            miruro_media "$ep_no" "$mode" || die "No sources found for $mode!"
+        fi
         select_quality "$quality"
         [ -n "${video_link:-}" ] || die "Episode not available or no valid source!"
         if [ "$do_hist" = "1" ]; then
@@ -96,23 +234,45 @@ case "$cmd" in
                 update_history 2>/dev/null || true
             fi
         fi
-        printf 'VIDEO=%s\nREFR=%s\nORIGIN=%s\nHLS=%s\nAUDIO=%s\nSUB=%s\n' \
-            "${video_link:-}" "${refr:-}" "${origin:-}" "${hls:-0}" "${audio_link:-}" "${sub_link:-}"
+        case "$anime_id" in
+            xf:* | jb:* | 7s:* | yh:*) _hist_id="$anime_id" ;;
+            *)
+                _al="${anime_id#al:}"
+                _al="${_al%%:*}"
+                _hist_id="al:$_al"
+                ;;
+        esac
+        printf 'VIDEO=%s\nREFR=%s\nORIGIN=%s\nHLS=%s\nAUDIO=%s\nSUB=%s\nHIST_ID=%s\n' \
+            "${video_link:-}" "${refr:-}" "${origin:-}" "${hls:-0}" "${audio_link:-}" "${sub_link:-}" "$_hist_id"
         ;;
     history)
         [ -f "$histfile" ] || exit 0
         cat "$histfile"
         ;;
     resolve_history)
-        target_al="$1"
+        raw_id="$1"
         anime_title="$2"
         last_ep="$3"
-        res="$(miruro_search "$(printf '%s' "$anime_title" | sed 's| |+|g')")" || exit 1
-        addr="$(printf '%s\n' "$res" | grep -m 1 "^${target_al}:" | cut -f 1)"
-        if [ -z "$addr" ]; then
-            die "History entry '$anime_title' could not be resolved"
-        fi
-        eps="$(miruro_episodes "$addr")" || exit 1
+        case "$raw_id" in
+            xf:* | jb:* | 7s:* | yh:*)
+                addr="$raw_id"
+                if has_fn provider_episodes; then
+                    eps="$(provider_episodes "$addr")" || exit 1
+                else
+                    die "当前 ani-cli 不支持历史源 $raw_id"
+                fi
+                ;;
+            *)
+                _al="${raw_id#al:}"
+                _al="${_al%%:*}"
+                res="$(miruro_search "$(printf '%s' "$anime_title" | sed 's| |+|g')")" || exit 1
+                addr="$(printf '%s\n' "$res" | grep -m 1 "^${_al}:" | cut -f 1)"
+                if [ -z "$addr" ]; then
+                    die "History entry '$anime_title' could not be resolved"
+                fi
+                eps="$(miruro_episodes "$addr")" || exit 1
+                ;;
+        esac
         _ep_rx="$(printf '%s' "$last_ep" | sed 's|[.]|\\.|g')"
         next_ep="$(printf '%s\n' "$eps" | sed -n "/^${_ep_rx}$/{n;p;}" | head -n 1)"
         printf 'ID=%s\nNEXT=%s\n' "$addr" "${next_ep:-}"
@@ -140,9 +300,28 @@ local function clean_error(str)
     return line
 end
 
-local function run_helper(cmd, extra_args, callback)
-    state.req_seq = state.req_seq + 1
-    local my_seq = state.req_seq
+local function provider_for_id(id)
+    if type(id) ~= "string" then return "miruro" end
+    if id:sub(1, 3) == "xf:" then return "xifan" end
+    if id:sub(1, 3) == "jb:" then return "jibi" end
+    if id:sub(1, 3) == "7s:" then return "7sefun" end
+    if id:sub(1, 3) == "yh:" then return "yinghua" end
+    return "miruro"
+end
+
+local function canonical_source_id(id)
+    if type(id) ~= "string" or id == "" then return "" end
+    if id:match("^xf:") or id:match("^jb:") or id:match("^7s:") or id:match("^yh:") then
+        return id
+    end
+    local al = id:gsub("^al:", ""):match("^([^:]+)")
+    if al and al ~= "" then
+        return "al:" .. al
+    end
+    return id
+end
+
+local function run_helper_raw(cmd, extra_args, callback)
     local args = { "sh", "-c", HELPER_SH, "ani_cli_helper", cmd, opts.ani_cli_bin }
     for _, v in ipairs(extra_args or {}) do
         table.insert(args, tostring(v))
@@ -154,13 +333,21 @@ local function run_helper(cmd, extra_args, callback)
         capture_stderr = true,
         args = args,
     }, function(success, result)
-        if my_seq ~= state.req_seq then return end
         if not success or not result or result.status ~= 0 then
             local err = clean_error(result and (result.stderr ~= "" and result.stderr or result.stdout))
             callback(nil, err ~= "" and err or "操作失败")
             return
         end
         callback(result.stdout or "", nil)
+    end)
+end
+
+local function run_helper(cmd, extra_args, callback)
+    state.op_seq = state.op_seq + 1
+    local my_seq = state.op_seq
+    run_helper_raw(cmd, extra_args, function(stdout, err)
+        if my_seq ~= state.op_seq then return end
+        callback(stdout, err)
     end)
 end
 
@@ -195,7 +382,7 @@ local function find_ep_index(ep_list, ep_no)
 end
 
 local function play_episode(anime_id, anime_title, ep_list, ep_no)
-    osd(string.format("正在解析: %s 第 %s 集…", anime_title, ep_no), 15)
+    osd(string.format("正在解析 [%s]: %s 第 %s 集…", SOURCE_BY_ID[provider_for_id(anime_id)].badge, anime_title, ep_no), 15)
     run_helper("play", {
         anime_id,
         ep_no,
@@ -218,6 +405,7 @@ local function play_episode(anime_id, anime_title, ep_list, ep_no)
         end
 
         local title_str = string.format("%s Episode %s", anime_title, ep_no)
+        local src_id = (info.HIST_ID and info.HIST_ID ~= "") and info.HIST_ID or canonical_source_id(anime_id)
         local load_opts = {
             ["force-media-title"] = title_str,
         }
@@ -242,6 +430,10 @@ local function play_episode(anime_id, anime_title, ep_list, ep_no)
         state.ep_list = ep_list or {}
         state.ep_no = ep_no
 
+        -- 供 bangumi_sync.lua 读取当前源的精确 ID，并用 media_title 防止本地文件误用旧值
+        mp.set_property("user-data/ani_cli/source_id", src_id)
+        mp.set_property("user-data/ani_cli/media_title", title_str)
+
         local ok, load_err = pcall(function()
             mp.command_native({
                 name = "loadfile",
@@ -257,7 +449,7 @@ local function play_episode(anime_id, anime_title, ep_list, ep_no)
             return
         end
 
-        osd("正在播放: " .. title_str .. "\n(按 Ctrl+f 可搜索中文字幕)", 4)
+        osd(string.format("正在播放 [%s]: %s\n(Ctrl+f 搜中文字幕 · Ctrl+b 绑定 Bangumi)", SOURCE_BY_ID[provider_for_id(anime_id)].badge, title_str), 4)
     end)
 end
 
@@ -291,53 +483,453 @@ local function select_episode(anime_id, anime_title, ep_list, default_ep)
 end
 
 local function fetch_episodes_and_select(anime_id, anime_title)
-    osd("正在获取集数列表: " .. anime_title .. "…", 8)
+    local badge = SOURCE_BY_ID[provider_for_id(anime_id)].badge
+    local my_op_seq = state.op_seq + 1
+    osd(string.format("正在获取集数 [%s]: %s…", badge, anime_title), 8)
     run_helper("episodes", { anime_id }, function(stdout, err)
         if err then
             msg.error("获取集数失败: " .. err)
-            osd("获取集数失败: " .. err, 5)
+            osd(string.format("获取集数失败 [%s]: %s\n(已返回搜索列表)", badge, err), 5)
+            reopen_search_menu_after_fail(my_op_seq)
             return
         end
         local ep_list = split_lines(stdout)
+        if #ep_list == 0 then
+            osd(string.format("[%s] 未找到可用集数\n(已返回搜索列表)", badge), 4)
+            reopen_search_menu_after_fail(my_op_seq)
+            return
+        end
         select_episode(anime_id, anime_title, ep_list, state.anime_id == anime_id and state.ep_no or nil)
     end)
 end
+
+-- ===================== uosc 分源 Tab 搜番面板 =====================
+
+local function get_limit_for_source(source_id)
+    local def = SOURCE_BY_ID[source_id]
+    local val = def and tonumber(opts[def.limit_opt]) or 0
+    if val and val > 0 then
+        return math.floor(val)
+    end
+    local base = tonumber(opts.max_results) or 15
+    if base < 1 then base = 15 end
+    return math.floor(base)
+end
+
+local function parse_search_output(source_id, stdout)
+    local def = SOURCE_BY_ID[source_id]
+    local out = {}
+    local seen = {}
+    for _, line in ipairs(split_lines(stdout)) do
+        local id, title = line:match("^([^\t]+)\t(.+)$")
+        if id and title and not seen[id] then
+            seen[id] = true
+            table.insert(out, {
+                id = id,
+                title = title,
+                source = source_id,
+                badge = def and def.badge or source_id,
+            })
+        end
+    end
+    local total = #out
+    local limit = get_limit_for_source(source_id)
+    if limit > 0 and #out > limit then
+        local capped = {}
+        for i = 1, limit do
+            capped[i] = out[i]
+        end
+        return capped, total
+    end
+    return out, total
+end
+
+local function get_tab_items(tab_id)
+    if tab_id == "all" then
+        local merged = {}
+        local total_available = 0
+        for _, def in ipairs(SOURCE_DEFS) do
+            local st = ui.sources[def.id]
+            if st and st.status == "done" then
+                total_available = total_available + (st.total or 0)
+                for _, it in ipairs(st.items or {}) do
+                    table.insert(merged, it)
+                end
+            end
+        end
+        local all_limit = tonumber(opts.max_results_all) or 0
+        if all_limit > 0 and #merged > all_limit then
+            local capped = {}
+            for i = 1, math.floor(all_limit) do
+                capped[i] = merged[i]
+            end
+            return capped, total_available
+        end
+        return merged, total_available
+    end
+    local st = ui.sources[tab_id]
+    if not st then return {}, 0 end
+    return st.items or {}, st.total or 0
+end
+
+local function tab_status_hint(tab_id)
+    if tab_id == "all" then
+        local loading = false
+        local shown = 0
+        local total = 0
+        local err_count = 0
+        for _, def in ipairs(SOURCE_DEFS) do
+            local st = ui.sources[def.id]
+            if st and st.enabled then
+                if st.status == "loading" then
+                    loading = true
+                elseif st.status == "error" then
+                    err_count = err_count + 1
+                elseif st.status == "done" then
+                    shown = shown + #(st.items or {})
+                    total = total + (st.total or 0)
+                end
+            end
+        end
+        local all_limit = tonumber(opts.max_results_all) or 0
+        if all_limit > 0 and shown > all_limit then
+            shown = math.floor(all_limit)
+        end
+        if loading then
+            return shown > 0 and string.format("%d · 搜索中…", shown) or "搜索中…"
+        end
+        if shown == 0 and err_count > 0 then
+            return "失败"
+        end
+        if total > shown then
+            return string.format("%d/%d", shown, total)
+        end
+        return tostring(shown)
+    end
+
+    local st = ui.sources[tab_id]
+    if not st or not st.enabled then
+        return "未启用"
+    end
+    if st.status == "loading" then
+        return "搜索中…"
+    end
+    if st.status == "error" then
+        return "失败"
+    end
+    local shown = #(st.items or {})
+    local total = st.total or shown
+    if total > shown then
+        return string.format("%d/%d", shown, total)
+    end
+    return tostring(shown)
+end
+
+local function build_menu_title()
+    local parts = {}
+    for _, tab in ipairs(ui.tabs) do
+        local h = tab_status_hint(tab.id)
+        local txt = string.format("%s %s", tab.short, h)
+        if tab.id == ui.active_tab then
+            table.insert(parts, "【" .. txt .. "】")
+        else
+            table.insert(parts, txt)
+        end
+    end
+    return "番剧 · " .. table.concat(parts, "  │  ")
+end
+
+local function send_uosc_menu(data, is_open_call)
+    data.type = MENU_TYPE
+    -- 注意: uosc 的 Menu:update 会重建 root 对象，因此每次 update-menu 也必须携带 callback
+    data.callback = { "ani_cli", "menu-event" }
+    local json = utils.format_json(data)
+    if not ui.open or is_open_call then
+        ui.open = true
+        mp.commandv("script-message-to", "uosc", "open-menu", json)
+    else
+        mp.commandv("script-message-to", "uosc", "update-menu", json)
+    end
+end
+
+render_search_menu = function(is_open_call)
+    local items = {}
+    ui.view_items = {}
+
+    for idx, tab in ipairs(ui.tabs) do
+        local is_active = (tab.id == ui.active_tab)
+        local count_hint = tab_status_hint(tab.id)
+        local limit_text = ""
+        if tab.id ~= "all" then
+            limit_text = string.format("上限 %d", get_limit_for_source(tab.id))
+        elseif (tonumber(opts.max_results_all) or 0) > 0 then
+            limit_text = string.format("上限 %d", math.floor(tonumber(opts.max_results_all)))
+        end
+        local hint = count_hint
+        if limit_text ~= "" and count_hint ~= "搜索中…" then
+            hint = count_hint .. " · " .. limit_text
+        end
+        table.insert(items, {
+            title = string.format("[%d] %s", idx, tab.label),
+            hint = hint,
+            icon = is_active and "check_circle" or "radio_button_unchecked",
+            active = is_active,
+            bold = is_active,
+            keep_open = true,
+            value = { action = "switch_tab", tab = tab.id },
+        })
+    end
+
+    table.insert(items, { separator = true, selectable = false })
+
+    local first_result_index = nil
+    local list = get_tab_items(ui.active_tab)
+    if #list > 0 then
+        for i, it in ipairs(list) do
+            ui.view_items[i] = it
+            table.insert(items, {
+                title = it.title,
+                hint = (ui.active_tab == "all") and ("[" .. it.badge .. "]") or "",
+                icon = "play_arrow",
+                keep_open = false,
+                value = { action = "pick", index = i },
+            })
+            if not first_result_index then
+                first_result_index = #items
+            end
+        end
+    else
+        local st = ui.active_tab ~= "all" and ui.sources[ui.active_tab] or nil
+        if st then
+            if st.status == "loading" then
+                table.insert(items, {
+                    title = "正在从 " .. st.label .. " 搜索…",
+                    icon = "spinner",
+                    align = "center",
+                    muted = true,
+                    italic = true,
+                    selectable = false,
+                })
+            elseif st.status == "error" then
+                table.insert(items, {
+                    title = st.label .. " 搜索失败: " .. (st.error or "未知错误"),
+                    icon = "info",
+                    align = "center",
+                    muted = true,
+                    selectable = false,
+                })
+            else
+                table.insert(items, {
+                    title = st.label .. " 未找到番剧",
+                    align = "center",
+                    muted = true,
+                    italic = true,
+                    selectable = false,
+                })
+            end
+        else
+            local any_loading = false
+            local errs = {}
+            for _, def in ipairs(SOURCE_DEFS) do
+                local s = ui.sources[def.id]
+                if s and s.enabled then
+                    if s.status == "loading" then
+                        any_loading = true
+                    elseif s.status == "error" then
+                        table.insert(errs, s.label .. ": " .. (s.error or "失败"))
+                    end
+                end
+            end
+            if any_loading then
+                table.insert(items, {
+                    title = "正在并行搜索各番剧源…",
+                    icon = "spinner",
+                    align = "center",
+                    muted = true,
+                    italic = true,
+                    selectable = false,
+                })
+            elseif #errs > 0 then
+                table.insert(items, {
+                    title = "未找到番剧（" .. table.concat(errs, "；") .. "）",
+                    icon = "info",
+                    align = "center",
+                    muted = true,
+                    selectable = false,
+                })
+            else
+                table.insert(items, {
+                    title = "未找到番剧: " .. ui.query,
+                    align = "center",
+                    muted = true,
+                    italic = true,
+                    selectable = false,
+                })
+            end
+        end
+    end
+
+    local bind_keys = {}
+    for i = 1, #ui.tabs do
+        bind_keys[i] = tostring(i)
+    end
+
+    local payload = {
+        title = build_menu_title(),
+        footnote = string.format("关键词: %s  ·  ←/→ 或 1-%d 切换 Tab  ·  回车选集  ·  Esc 关闭", ui.query, #ui.tabs),
+        search_style = "disabled",
+        bind_keys = bind_keys,
+        items = items,
+    }
+    if is_open_call and first_result_index then
+        payload.selected_index = first_result_index
+    end
+    send_uosc_menu(payload, is_open_call)
+end
+
+local function switch_tab_by_offset(delta)
+    if #ui.tabs == 0 then return end
+    local cur = 1
+    for i, tab in ipairs(ui.tabs) do
+        if tab.id == ui.active_tab then
+            cur = i
+            break
+        end
+    end
+    local next_idx = ((cur - 1 + delta) % #ui.tabs) + 1
+    ui.active_tab = ui.tabs[next_idx].id
+    render_search_menu(false)
+end
+
+local function on_menu_event(raw_json)
+    local ev = utils.parse_json(raw_json or "")
+    if type(ev) ~= "table" then return end
+
+    if ev.type == "close" then
+        -- 防止旧菜单被同类型新菜单替换时迟到的 close 误把 ui.open 置为 false
+        if mp.get_property("user-data/uosc/menu/type") ~= MENU_TYPE then
+            ui.open = false
+        end
+        return
+    end
+
+    if not ui.open then
+        return
+    end
+
+    if ev.type == "activate" and type(ev.value) == "table" then
+        local action = ev.value.action
+        if action == "switch_tab" and ev.value.tab then
+            if ev.value.tab ~= ui.active_tab then
+                ui.active_tab = ev.value.tab
+                render_search_menu(false)
+            end
+        elseif action == "pick" then
+            local chosen = ui.view_items[ev.value.index]
+            close_search_menu()
+            if chosen then
+                fetch_episodes_and_select(chosen.id, chosen.title)
+            end
+        end
+        return
+    end
+
+    if ev.type == "key" then
+        if ev.id == "left" then
+            switch_tab_by_offset(-1)
+        elseif ev.id == "right" then
+            switch_tab_by_offset(1)
+        else
+            local num = tonumber(ev.id)
+            if num and num >= 1 and num <= #ui.tabs then
+                local target_tab = ui.tabs[num].id
+                if target_tab ~= ui.active_tab then
+                    ui.active_tab = target_tab
+                    render_search_menu(false)
+                end
+            end
+        end
+    end
+end
+
+mp.register_script_message("menu-event", on_menu_event)
 
 local function do_search(query)
     if not query or query:match("^%s*$") then
         osd("关键词为空", 3)
         return
     end
-    osd("正在搜索番剧: " .. query .. "…", 8)
-    run_helper("search", { query }, function(stdout, err)
-        if err then
-            msg.error("搜索番剧失败: " .. err)
-            osd("搜索失败: " .. err, 5)
-            return
+    state.search_seq = state.search_seq + 1
+    local my_seq = state.search_seq
+
+    local tabs = {}
+    local sources = {}
+    local enabled_defs = {}
+    for _, def in ipairs(SOURCE_DEFS) do
+        local en = not not opts[def.enable_opt]
+        sources[def.id] = {
+            id = def.id,
+            label = def.label,
+            enabled = en,
+            status = en and "loading" or "disabled",
+            items = {},
+            total = 0,
+            error = nil,
+        }
+        if en then
+            table.insert(enabled_defs, def)
         end
-        local results = {}
-        local display = {}
-        for _, line in ipairs(split_lines(stdout)) do
-            local id, title = line:match("^([^\t]+)\t(.+)$")
-            if id and title then
-                table.insert(results, { id = id, title = title })
-                table.insert(display, title)
+    end
+
+    if #enabled_defs == 0 then
+        osd("未启用任何番剧源", 3)
+        return
+    end
+
+    if #enabled_defs > 1 then
+        table.insert(tabs, { id = "all", label = "全部", short = "全部" })
+    end
+    for _, def in ipairs(enabled_defs) do
+        table.insert(tabs, { id = def.id, label = def.label, short = def.short })
+    end
+
+    ui.query = query
+    ui.tabs = tabs
+    ui.sources = sources
+    ui.active_tab = tabs[1].id
+
+    render_search_menu(not ui.open)
+
+    local function finish_source(source_id, stdout, err_msg)
+        if my_seq ~= state.search_seq then return end
+        local st = ui.sources[source_id]
+        if not st then return end
+        if err_msg and err_msg ~= "" then
+            st.status = "error"
+            st.error = err_msg
+            st.items = {}
+            st.total = 0
+        else
+            local capped, total = parse_search_output(source_id, stdout)
+            st.status = "done"
+            st.items = capped
+            st.total = total
+            st.error = nil
+        end
+        if ui.open then
+            render_search_menu(false)
+        end
+    end
+
+    for _, def in ipairs(enabled_defs) do
+        local sid = def.id
+        run_helper_raw("search", { sid, query }, function(stdout, err)
+            if err then
+                msg.error(def.label .. " 搜索失败: " .. err)
             end
-        end
-        if #results == 0 then
-            osd("未找到番剧: " .. query, 4)
-            return
-        end
-        input.select({
-            prompt = "选择番剧 (" .. query .. "): ",
-            items = display,
-            submit = function(idx)
-                if idx and results[idx] then
-                    fetch_episodes_and_select(results[idx].id, results[idx].title)
-                end
-            end,
-        })
-    end)
+            finish_source(sid, stdout, err)
+        end)
+    end
 end
 
 local function open_search()
@@ -373,9 +965,9 @@ local function open_history()
         for i = #lines, 1, -1 do
             local ep_no, raw_id, title = lines[i]:match("^([^\t]+)\t([^\t]+)\t([^\t]+)")
             if ep_no and raw_id and title then
-                local al = raw_id:gsub("^al:", ""):gsub(":.*$", "")
-                table.insert(entries, { ep_no = ep_no, al_id = al, title = title })
-                table.insert(display, string.format("%s  (上次看到第 %s 集)", title, ep_no))
+                local badge = SOURCE_BY_ID[provider_for_id(raw_id)].badge
+                table.insert(entries, { ep_no = ep_no, raw_id = raw_id, title = title })
+                table.insert(display, string.format("[%s] %s  (上次看到第 %s 集)", badge, title, ep_no))
             end
         end
         if #entries == 0 then
@@ -389,7 +981,7 @@ local function open_history()
                 local entry = idx and entries[idx]
                 if not entry then return end
                 osd("正在解析历史番剧: " .. entry.title .. "…", 10)
-                run_helper("resolve_history", { entry.al_id, entry.title, entry.ep_no }, function(out, rerr)
+                run_helper("resolve_history", { entry.raw_id, entry.title, entry.ep_no }, function(out, rerr)
                     if rerr then
                         msg.error("解析历史失败: " .. rerr)
                         osd("解析历史失败: " .. rerr, 5)

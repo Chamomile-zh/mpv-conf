@@ -28,7 +28,12 @@ local opts = {
     os_agent = "uosc v5.13.0",
     os_languages = "zh-cn,zh-tw",
     sub_dir = "/tmp/mpv-zh-sub",
-    max_results = 40,
+    -- 每个来源 Tab 默认最大显示结果数（设为 0 时回退使用 max_results）
+    max_results = 15,
+    max_results_all = 0,
+    max_results_xunlei = 0,
+    max_results_subdl = 0,
+    max_results_opensubtitles = 0,
     timeout = 12,
     -- 设为 true 时，加载新中文字幕后只移除之前由 zh_sub 加载的 [ZH] 轨，保留原外挂字幕（如英文 .vtt）
     replace_zh_only = true,
@@ -39,6 +44,27 @@ local opts = {
 options.read_options(opts, "zh_sub")
 
 local search_seq = 0
+local MENU_TYPE = "zh_sub_results"
+
+local SOURCE_DEFS = {
+    { id = "xunlei", label = "迅雷", short = "迅雷", rank = 1, limit_opt = "max_results_xunlei" },
+    { id = "subdl", label = "SubDL", short = "SubDL", rank = 2, limit_opt = "max_results_subdl" },
+    { id = "opensubtitles", label = "OpenSubtitles", short = "OS", rank = 3, limit_opt = "max_results_opensubtitles" },
+}
+
+local SOURCE_BY_ID = {}
+for _, def in ipairs(SOURCE_DEFS) do
+    SOURCE_BY_ID[def.id] = def
+end
+
+local ui = {
+    open = false,
+    query = "",
+    active_tab = "all",
+    tabs = {},
+    sources = {},
+    view_items = {},
+}
 
 local function get_ziggy_path()
     return os.getenv("MPV_UOSC_ZIGGY")
@@ -648,50 +674,376 @@ local function parse_opensubtitles(raw_json, match_score)
     return out
 end
 
-local function show_results(query, items, errors)
-    if #items == 0 then
-        if errors and #errors > 0 then
-            osd("搜索字幕失败:\n" .. table.concat(errors, "\n"), 5)
-        else
-            osd("未找到字幕: " .. query, 4)
-        end
-        return
+local function get_limit_for_source(source_id)
+    local def = SOURCE_BY_ID[source_id]
+    local val = def and tonumber(opts[def.limit_opt]) or 0
+    if val and val > 0 then
+        return math.floor(val)
     end
+    local base = tonumber(opts.max_results) or 15
+    if base < 1 then base = 15 end
+    return math.floor(base)
+end
 
-    table.sort(items, function(a, b)
+local function sort_items(list)
+    table.sort(list, function(a, b)
         if a.score ~= b.score then return a.score > b.score end
         if a.lrank ~= b.lrank then return a.lrank < b.lrank end
         if a.source_rank ~= b.source_rank then return a.source_rank < b.source_rank end
         if a.erank ~= b.erank then return a.erank < b.erank end
         return a.name < b.name
     end)
+end
 
-    local display = {}
-    local capped = {}
-    local seen_display = {}
-    for _, it in ipairs(items) do
-        local dedup_key = it.name:lower() .. "|" .. it.ext .. (it.source == "opensubtitles" and ("|" .. it.lang) or "")
-        if not seen_display[dedup_key] then
-            seen_display[dedup_key] = true
-            table.insert(capped, it)
+local function dedup_and_cap(items, limit)
+    local copy = {}
+    for _, it in ipairs(items or {}) do
+        table.insert(copy, it)
+    end
+    sort_items(copy)
+
+    local deduped = {}
+    local seen = {}
+    for _, it in ipairs(copy) do
+        local dedup_key = it.source .. "|" .. it.name:lower() .. "|" .. it.ext
+            .. (it.source == "opensubtitles" and ("|" .. it.lang) or "")
+        if not seen[dedup_key] then
+            seen[dedup_key] = true
+            table.insert(deduped, it)
+        end
+    end
+
+    local total = #deduped
+    if limit and limit > 0 and #deduped > limit then
+        local capped = {}
+        for i = 1, limit do
+            capped[i] = deduped[i]
+        end
+        return capped, total
+    end
+    return deduped, total
+end
+
+local function get_tab_items(tab_id)
+    if tab_id == "all" then
+        local merged = {}
+        local total_available = 0
+        for _, def in ipairs(SOURCE_DEFS) do
+            local st = ui.sources[def.id]
+            if st and st.status == "done" then
+                total_available = total_available + (st.total or 0)
+                for _, it in ipairs(st.items or {}) do
+                    table.insert(merged, it)
+                end
+            end
+        end
+        sort_items(merged)
+        local all_limit = tonumber(opts.max_results_all) or 0
+        if all_limit > 0 and #merged > all_limit then
+            local capped = {}
+            for i = 1, math.floor(all_limit) do
+                capped[i] = merged[i]
+            end
+            return capped, total_available
+        end
+        return merged, total_available
+    end
+
+    local st = ui.sources[tab_id]
+    if not st then return {}, 0 end
+    return st.items or {}, st.total or 0
+end
+
+local function tab_status_hint(tab_id)
+    if tab_id == "all" then
+        local loading = false
+        local shown = 0
+        local total = 0
+        local err_count = 0
+        for _, def in ipairs(SOURCE_DEFS) do
+            local st = ui.sources[def.id]
+            if st and st.enabled then
+                if st.status == "loading" then
+                    loading = true
+                elseif st.status == "error" then
+                    err_count = err_count + 1
+                elseif st.status == "done" then
+                    shown = shown + #(st.items or {})
+                    total = total + (st.total or 0)
+                end
+            end
+        end
+        local all_limit = tonumber(opts.max_results_all) or 0
+        if all_limit > 0 and shown > all_limit then
+            shown = math.floor(all_limit)
+        end
+        if loading then
+            return shown > 0 and string.format("%d · 搜索中…", shown) or "搜索中…"
+        end
+        if shown == 0 and err_count > 0 then
+            return "失败"
+        end
+        if total > shown then
+            return string.format("%d/%d", shown, total)
+        end
+        return tostring(shown)
+    end
+
+    local st = ui.sources[tab_id]
+    if not st or not st.enabled then
+        return "未启用"
+    end
+    if st.status == "loading" then
+        return "搜索中…"
+    end
+    if st.status == "error" then
+        return "失败"
+    end
+    local shown = #(st.items or {})
+    local total = st.total or shown
+    if total > shown then
+        return string.format("%d/%d", shown, total)
+    end
+    return tostring(shown)
+end
+
+local function build_menu_title()
+    local parts = {}
+    for _, tab in ipairs(ui.tabs) do
+        local h = tab_status_hint(tab.id)
+        local txt = string.format("%s %s", tab.short, h)
+        if tab.id == ui.active_tab then
+            table.insert(parts, "【" .. txt .. "】")
+        else
+            table.insert(parts, txt)
+        end
+    end
+    return "字幕 · " .. table.concat(parts, "  │  ")
+end
+
+local function send_uosc_menu(data, is_open_call)
+    data.type = MENU_TYPE
+    -- 注意: uosc 的 Menu:update 会重建 root 对象，因此每次 update-menu 也必须携带 callback
+    data.callback = { "zh_sub", "menu-event" }
+    local json = utils.format_json(data)
+    if not ui.open or is_open_call then
+        ui.open = true
+        mp.commandv("script-message-to", "uosc", "open-menu", json)
+    else
+        mp.commandv("script-message-to", "uosc", "update-menu", json)
+    end
+end
+
+local function render_results_menu(is_open_call)
+    local items = {}
+    ui.view_items = {}
+
+    -- Tab 切换栏
+    for idx, tab in ipairs(ui.tabs) do
+        local is_active = (tab.id == ui.active_tab)
+        local count_hint = tab_status_hint(tab.id)
+        local limit_text = ""
+        if tab.id ~= "all" then
+            limit_text = string.format("上限 %d", get_limit_for_source(tab.id))
+        elseif (tonumber(opts.max_results_all) or 0) > 0 then
+            limit_text = string.format("上限 %d", math.floor(tonumber(opts.max_results_all)))
+        end
+        local hint = count_hint
+        if limit_text ~= "" and count_hint ~= "搜索中…" then
+            hint = count_hint .. " · " .. limit_text
+        end
+        table.insert(items, {
+            title = string.format("[%d] %s", idx, tab.label),
+            hint = hint,
+            icon = is_active and "check_circle" or "radio_button_unchecked",
+            active = is_active,
+            bold = is_active,
+            keep_open = true,
+            value = { action = "switch_tab", tab = tab.id },
+        })
+    end
+
+    table.insert(items, { separator = true, selectable = false })
+
+    local first_result_index = nil
+    local list = get_tab_items(ui.active_tab)
+    if #list > 0 then
+        for i, it in ipairs(list) do
+            ui.view_items[i] = it
             local ext_label = it.source == "opensubtitles" and "SUB" or it.ext:upper()
-            table.insert(display, string.format("[%s][%s][%s] %s", it.source_tag, it.lang, ext_label, it.name))
-            if #capped >= opts.max_results then
-                break
+            local hint
+            if ui.active_tab == "all" then
+                hint = string.format("[%s][%s][%s]", it.source_tag, it.lang, ext_label)
+            else
+                hint = string.format("[%s][%s]", it.lang, ext_label)
+            end
+            table.insert(items, {
+                title = it.name,
+                hint = hint,
+                icon = "file_download",
+                keep_open = false,
+                value = { action = "download", index = i },
+            })
+            if not first_result_index then
+                first_result_index = #items
+            end
+        end
+    else
+        local st = ui.active_tab ~= "all" and ui.sources[ui.active_tab] or nil
+        if st then
+            if st.status == "loading" then
+                table.insert(items, {
+                    title = "正在从 " .. st.label .. " 搜索…",
+                    icon = "spinner",
+                    align = "center",
+                    muted = true,
+                    italic = true,
+                    selectable = false,
+                })
+            elseif st.status == "error" then
+                table.insert(items, {
+                    title = st.label .. " 搜索失败: " .. (st.error or "未知错误"),
+                    icon = "info",
+                    align = "center",
+                    muted = true,
+                    selectable = false,
+                })
+            else
+                table.insert(items, {
+                    title = st.label .. " 未找到匹配字幕",
+                    align = "center",
+                    muted = true,
+                    italic = true,
+                    selectable = false,
+                })
+            end
+        else
+            -- 全部 tab 暂无结果
+            local any_loading = false
+            local errs = {}
+            for _, def in ipairs(SOURCE_DEFS) do
+                local s = ui.sources[def.id]
+                if s and s.enabled then
+                    if s.status == "loading" then
+                        any_loading = true
+                    elseif s.status == "error" then
+                        table.insert(errs, s.label .. ": " .. (s.error or "失败"))
+                    end
+                end
+            end
+            if any_loading then
+                table.insert(items, {
+                    title = "正在搜索各字幕源…",
+                    icon = "spinner",
+                    align = "center",
+                    muted = true,
+                    italic = true,
+                    selectable = false,
+                })
+            elseif #errs > 0 then
+                table.insert(items, {
+                    title = "未获取到字幕（" .. table.concat(errs, "；") .. "）",
+                    icon = "info",
+                    align = "center",
+                    muted = true,
+                    selectable = false,
+                })
+            else
+                table.insert(items, {
+                    title = "未找到字幕: " .. ui.query,
+                    align = "center",
+                    muted = true,
+                    italic = true,
+                    selectable = false,
+                })
             end
         end
     end
 
-    input.select({
-        prompt = "选择中文字幕 (" .. query .. "): ",
-        items = display,
-        submit = function(idx)
-            if idx and capped[idx] then
-                download_and_load(capped[idx])
-            end
-        end,
-    })
+    local bind_keys = {}
+    for i = 1, #ui.tabs do
+        bind_keys[i] = tostring(i)
+    end
+
+    local payload = {
+        title = build_menu_title(),
+        footnote = string.format("关键词: %s  ·  ←/→ 或 1-%d 切换 Tab  ·  回车加载  ·  Esc 关闭", ui.query, #ui.tabs),
+        search_style = "disabled",
+        bind_keys = bind_keys,
+        items = items,
+    }
+    if is_open_call and first_result_index then
+        payload.selected_index = first_result_index
+    end
+    send_uosc_menu(payload, is_open_call)
 end
+
+local function switch_tab_by_offset(delta)
+    if #ui.tabs == 0 then return end
+    local cur = 1
+    for i, tab in ipairs(ui.tabs) do
+        if tab.id == ui.active_tab then
+            cur = i
+            break
+        end
+    end
+    local next_idx = ((cur - 1 + delta) % #ui.tabs) + 1
+    ui.active_tab = ui.tabs[next_idx].id
+    render_results_menu(false)
+end
+
+local function on_menu_event(raw_json)
+    local ev = utils.parse_json(raw_json or "")
+    if type(ev) ~= "table" then return end
+
+    if ev.type == "close" then
+        if mp.get_property("user-data/uosc/menu/type") ~= MENU_TYPE then
+            ui.open = false
+        end
+        return
+    end
+
+    if not ui.open then
+        return
+    end
+
+    if ev.type == "activate" and type(ev.value) == "table" then
+        local action = ev.value.action
+        if action == "switch_tab" and ev.value.tab then
+            if ev.value.tab ~= ui.active_tab then
+                ui.active_tab = ev.value.tab
+                render_results_menu(false)
+            end
+        elseif action == "download" then
+            local chosen = ui.view_items[ev.value.index]
+            ui.open = false
+            mp.commandv("script-message-to", "uosc", "close-menu", MENU_TYPE)
+            if chosen then
+                download_and_load(chosen)
+            end
+        end
+        return
+    end
+
+    if ev.type == "key" then
+        if ev.id == "left" then
+            switch_tab_by_offset(-1)
+        elseif ev.id == "right" then
+            switch_tab_by_offset(1)
+        else
+            local num = tonumber(ev.id)
+            if num and num >= 1 and num <= #ui.tabs then
+                local target_tab = ui.tabs[num].id
+                if target_tab ~= ui.active_tab then
+                    ui.active_tab = target_tab
+                    render_results_menu(false)
+                end
+            end
+        end
+    end
+end
+
+mp.register_script_message("menu-event", on_menu_event)
 
 local function search_subs(query)
     if not query or query == "" then
@@ -701,40 +1053,82 @@ local function search_subs(query)
     search_seq = search_seq + 1
     local my_seq = search_seq
     local match_score = build_matcher(query)
-    local all_items = {}
-    local errors = {}
-    local pending = 0
-
-    local function finish_one(items, err_msg)
-        if my_seq ~= search_seq then return end
-        if items then
-            for _, it in ipairs(items) do
-                table.insert(all_items, it)
-            end
-        end
-        if err_msg and err_msg ~= "" then
-            table.insert(errors, err_msg)
-        end
-        pending = pending - 1
-        if pending == 0 then
-            show_results(query, all_items, errors)
-        end
-    end
 
     local use_xl = opts.enable_xunlei
     local subdl_key = (opts.subdl_api_key or ""):gsub("^%s+", ""):gsub("%s+$", "")
     local use_subdl = opts.enable_subdl and subdl_key ~= ""
     local use_os = opts.enable_opensubtitles
-    if use_xl then pending = pending + 1 end
-    if use_subdl then pending = pending + 1 end
-    if use_os then pending = pending + 1 end
 
-    if pending == 0 then
-        osd("未启用任何字幕源", 3)
+    local enabled_map = {
+        xunlei = use_xl,
+        subdl = use_subdl,
+        opensubtitles = use_os,
+    }
+
+    local tabs = {}
+    local sources = {}
+    local enabled_count = 0
+    for _, def in ipairs(SOURCE_DEFS) do
+        local en = enabled_map[def.id]
+        sources[def.id] = {
+            id = def.id,
+            label = def.label,
+            enabled = en,
+            status = en and "loading" or "disabled",
+            items = {},
+            total = 0,
+            error = nil,
+        }
+        if en then
+            enabled_count = enabled_count + 1
+        end
+    end
+
+    if enabled_count == 0 then
+        if opts.enable_subdl and subdl_key == "" then
+            osd("未启用任何字幕源（SubDL 尚未填写 subdl_api_key）", 4)
+        else
+            osd("未启用任何字幕源", 3)
+        end
         return
     end
 
-    osd("正在搜索字幕: " .. query, 5)
+    if enabled_count > 1 then
+        table.insert(tabs, { id = "all", label = "全部", short = "全部" })
+    end
+    for _, def in ipairs(SOURCE_DEFS) do
+        if enabled_map[def.id] then
+            table.insert(tabs, { id = def.id, label = def.label, short = def.short })
+        end
+    end
+
+    ui.query = query
+    ui.tabs = tabs
+    ui.sources = sources
+    ui.active_tab = tabs[1].id
+
+    render_results_menu(not ui.open)
+
+    local function finish_source(source_id, raw_items, err_msg)
+        if my_seq ~= search_seq then return end
+        local st = ui.sources[source_id]
+        if not st then return end
+        if err_msg and err_msg ~= "" then
+            st.status = "error"
+            st.error = err_msg
+            st.items = {}
+            st.total = 0
+        else
+            local capped, total = dedup_and_cap(raw_items or {}, get_limit_for_source(source_id))
+            st.status = "done"
+            st.items = capped
+            st.total = total
+            st.error = nil
+        end
+        if ui.open then
+            render_results_menu(false)
+        end
+    end
 
     if use_xl then
         local api = opts.api_url .. url_encode(query)
@@ -753,10 +1147,10 @@ local function search_subs(query)
             if not success or not result or result.status ~= 0 then
                 local err = first_line(result and result.stderr)
                 msg.error("迅雷搜索失败: " .. (err ~= "" and err or "unknown"))
-                finish_one(nil, "迅雷: " .. (err ~= "" and err or "请求失败"))
+                finish_source("xunlei", nil, err ~= "" and err or "请求失败")
                 return
             end
-            finish_one(parse_xunlei(result.stdout or "", match_score), nil)
+            finish_source("xunlei", parse_xunlei(result.stdout or "", match_score), nil)
         end)
     end
 
@@ -787,17 +1181,17 @@ local function search_subs(query)
             if not success or not result or result.status ~= 0 then
                 local err = first_line(result and result.stderr)
                 msg.error("SubDL 搜索失败: " .. (err ~= "" and err or "unknown"))
-                finish_one(nil, "SubDL: " .. (err ~= "" and err or "请求失败"))
+                finish_source("subdl", nil, err ~= "" and err or "请求失败")
                 return
             end
             local parsed = utils.parse_json(result.stdout or "")
             if not parsed or parsed.status == false then
                 local err = first_line(parsed and (parsed.error or parsed.message) or result.stdout)
                 msg.error("SubDL 接口错误: " .. (err ~= "" and err or "unknown"))
-                finish_one(nil, "SubDL: " .. (err ~= "" and err or "接口错误"))
+                finish_source("subdl", nil, err ~= "" and err or "接口错误")
                 return
             end
-            finish_one(parse_subdl(result.stdout or "", match_score, ep_num), nil)
+            finish_source("subdl", parse_subdl(result.stdout or "", match_score, ep_num), nil)
         end)
     end
 
@@ -821,17 +1215,17 @@ local function search_subs(query)
             if not success or not result or result.status ~= 0 then
                 local err = first_line(result and (result.stderr ~= "" and result.stderr or result.stdout))
                 msg.error("OpenSubtitles 搜索失败: " .. (err ~= "" and err or "unknown"))
-                finish_one(nil, "OpenSubtitles: " .. (err ~= "" and err or "请求失败"))
+                finish_source("opensubtitles", nil, err ~= "" and err or "请求失败")
                 return
             end
             local parsed = utils.parse_json(result.stdout or "")
             if parsed and parsed.error then
                 local err = first_line(parsed.message)
                 msg.error("OpenSubtitles 接口错误: " .. (err ~= "" and err or "unknown"))
-                finish_one(nil, "OpenSubtitles: " .. (err ~= "" and err or "接口错误"))
+                finish_source("opensubtitles", nil, err ~= "" and err or "接口错误")
                 return
             end
-            finish_one(parse_opensubtitles(result.stdout or "", match_score), nil)
+            finish_source("opensubtitles", parse_opensubtitles(result.stdout or "", match_score), nil)
         end)
     end
 end
