@@ -71,6 +71,7 @@ local state = {
     ep_no = nil,
     op_seq = 0,
     search_seq = 0,
+    pending_subs = nil, -- { media_title, en, zh } 在 file-loaded 时按轨挂载，避免 URL 中 ":" 被 sub-files 拆分
 }
 
 local ui = {
@@ -242,8 +243,8 @@ case "$cmd" in
                 _hist_id="al:$_al"
                 ;;
         esac
-        printf 'VIDEO=%s\nREFR=%s\nORIGIN=%s\nHLS=%s\nAUDIO=%s\nSUB=%s\nHIST_ID=%s\n' \
-            "${video_link:-}" "${refr:-}" "${origin:-}" "${hls:-0}" "${audio_link:-}" "${sub_link:-}" "$_hist_id"
+        printf 'VIDEO=%s\nREFR=%s\nORIGIN=%s\nHLS=%s\nAUDIO=%s\nSUB=%s\nSUB_ZH=%s\nHIST_ID=%s\n' \
+            "${video_link:-}" "${refr:-}" "${origin:-}" "${hls:-0}" "${audio_link:-}" "${sub_link:-}" "${sub_zh_link:-}" "$_hist_id"
         ;;
     history)
         [ -f "$histfile" ] || exit 0
@@ -415,20 +416,27 @@ local function play_episode(anime_id, anime_title, ep_list, ep_no)
         if info.ORIGIN and info.ORIGIN ~= "" then
             load_opts["http-header-fields"] = "Origin: " .. info.ORIGIN
         end
-        if info.HLS == "1" and (not info.SUB or info.SUB == "") then
+        local has_sub = (info.SUB and info.SUB ~= "") or (info.SUB_ZH and info.SUB_ZH ~= "")
+        if info.HLS == "1" and not has_sub then
             load_opts["demuxer-lavf-format"] = "hls"
         end
         if info.AUDIO and info.AUDIO ~= "" then
             load_opts["audio-file"] = info.AUDIO
-        end
-        if info.SUB and info.SUB ~= "" then
-            load_opts["sub-file"] = info.SUB
         end
 
         state.anime_id = anime_id
         state.anime_title = anime_title
         state.ep_list = ep_list or {}
         state.ep_no = ep_no
+        if has_sub then
+            state.pending_subs = {
+                media_title = title_str,
+                en = (info.SUB and info.SUB ~= "") and info.SUB or nil,
+                zh = (info.SUB_ZH and info.SUB_ZH ~= "") and info.SUB_ZH or nil,
+            }
+        else
+            state.pending_subs = nil
+        end
 
         -- 供 bangumi_sync.lua 读取当前源的精确 ID，并用 media_title 防止本地文件误用旧值
         mp.set_property("user-data/ani_cli/source_id", src_id)
@@ -1040,6 +1048,22 @@ local function step_episode(delta)
     end
     play_episode(state.anime_id, state.anime_title, state.ep_list, target_ep)
 end
+
+local function on_file_loaded()
+    local ps = state.pending_subs
+    if not ps then return end
+    state.pending_subs = nil
+    local cur = mp.get_property("media-title")
+    if not cur or cur ~= ps.media_title then return end
+    if ps.en then
+        mp.commandv("sub-add", ps.en, ps.zh and "auto" or "select", "[Miruro] English")
+    end
+    if ps.zh then
+        mp.commandv("sub-add", ps.zh, "select", "[Miruro] 中文")
+    end
+end
+
+mp.register_event("file-loaded", on_file_loaded)
 
 mp.add_key_binding(opts.key_search, "search", on_search_binding, { complex = true })
 mp.add_key_binding(opts.key_history, "history", open_history)
