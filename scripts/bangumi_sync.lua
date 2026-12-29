@@ -108,7 +108,7 @@ end
 
 local function load_store()
     if store then return store end
-    store = { me = nil, collections = {}, episodes = {}, pending = {} }
+    store = { me = nil, collections = {}, episodes = {}, pending = {}, aliases = {} }
     local f = io.open(get_state_path(), "rb")
     if not f then return store end
     local raw = f:read("*a")
@@ -126,6 +126,9 @@ local function load_store()
         end
         if type(data.pending) == "table" then
             store.pending = data.pending
+        end
+        if type(data.aliases) == "table" then
+            store.aliases = data.aliases
         end
     end
     return store
@@ -530,6 +533,7 @@ local function api_request(method, path, body_tbl, need_auth, callback, attempt)
             if attempt < max_attempts then
                 msg.warn(string.format("Bangumi 请求失败，准备第 %d/%d 次重试: %s %s (%s)",
                     attempt + 1, max_attempts, method, path, err ~= "" and err or "network error"))
+                osd(string.format("Bangumi 网络波动，正在重试 (%d/%d)…", attempt + 1, max_attempts), 2)
                 mp.add_timeout(1, function()
                     api_request(method, path, body_tbl, need_auth, callback, attempt + 1)
                 end)
@@ -707,7 +711,9 @@ local function sync_episode(is_auto)
 
     local my_seq = state.file_seq
     state.syncing = true
-    if not is_auto then
+    if is_auto then
+        osd(string.format("已达 %.0f%%，正在自动同步: %s 第 %g 集…", opts.sync_threshold * 100, display_subject_name(entry), ep_num), 4)
+    else
         osd(string.format("正在同步: %s 第 %g 集…", display_subject_name(entry), ep_num), 5)
     end
 
@@ -1373,15 +1379,21 @@ local function open_collection(col_type, offset, force_refresh)
 
     ui.seq = ui.seq + 1
     local my_seq = ui.seq
+    osd(string.format("正在拉取「%s」列表…", meta.label), 6)
     render_loading("Bangumi · " .. meta.label)
 
     fetch_collection_page(col_type, offset, force_refresh, function(data, err)
-        if my_seq ~= ui.seq or not ui.open then return end
         if err or not data then
-            render_error_card("Bangumi · " .. meta.label, err or "拉取失败", { action = "home" })
+            osd(string.format("拉取「%s」失败: %s", meta.label, tostring(err or "未知错误")), 4)
+            if my_seq == ui.seq and ui.open then
+                render_error_card("Bangumi · " .. meta.label, err or "拉取失败", { action = "home" })
+            end
             return
         end
-        render_collection(col_type, offset, data)
+        osd(string.format("拉取成功: 「%s」共 %d 条", meta.label, tonumber(data.total) or #(data.data or {})), 3)
+        if my_seq == ui.seq and ui.open then
+            render_collection(col_type, offset, data)
+        end
     end)
 end
 
@@ -1516,6 +1528,7 @@ render_episodes = function()
                     name_cn = cur.name_cn,
                     name = cur.name,
                     title = cur.title,
+                    subject_id = cur.subject_id,
                 },
                 actions = {
                     {
@@ -1562,7 +1575,7 @@ render_episodes = function()
     table.insert(items, {
         title = "在 ani-cli 搜索播放此番",
         icon = "play_arrow",
-        value = { action = "play_anicli", name_cn = cur.name_cn, name = cur.name, title = cur.title },
+        value = { action = "play_anicli", subject_id = cur.subject_id, name_cn = cur.name_cn, name = cur.name, title = cur.title },
     })
     table.insert(items, {
         title = "在浏览器打开条目页",
@@ -1611,15 +1624,19 @@ local function open_episodes(val, force_refresh)
 
     ui.seq = ui.seq + 1
     local my_seq = ui.seq
-    render_loading(val.title or "分集进度")
+    local show_label = val.title or "分集进度"
+    osd(string.format("正在拉取分集: %s…", show_label), 6)
+    render_loading(show_label)
     fetch_user_episodes(val.subject_id, 0, {}, function(list, err)
-        if my_seq ~= ui.seq or not ui.open then return end
         if err or not list then
-            render_error_card(
-                val.title or "分集进度",
-                err or "获取分集失败",
-                { action = "open_collection", col_type = val.col_type, offset = val.offset }
-            )
+            osd(string.format("拉取分集失败: %s\n%s", show_label, tostring(err or "未知错误")), 4)
+            if my_seq == ui.seq and ui.open then
+                render_error_card(
+                    show_label,
+                    err or "获取分集失败",
+                    { action = "open_collection", col_type = val.col_type, offset = val.offset }
+                )
+            end
             return
         end
         -- 保留尚未上传成功的本地待同步进度，避免被拉取静默覆盖
@@ -1628,16 +1645,19 @@ local function open_episodes(val, force_refresh)
         state.ep_cache[val.subject_id] = nil
         update_local_collection_ep_status(val.subject_id)
         save_store()
-        ui.current_ep = {
-            subject_id = val.subject_id,
-            title = val.title,
-            name = val.name or "",
-            name_cn = val.name_cn or "",
-            col_type = val.col_type,
-            offset = val.offset,
-            list = list,
-        }
-        render_episodes()
+        osd(string.format("拉取成功: %s（共 %d 集）", show_label, #list), 3)
+        if my_seq == ui.seq and ui.open then
+            ui.current_ep = {
+                subject_id = val.subject_id,
+                title = val.title,
+                name = val.name or "",
+                name_cn = val.name_cn or "",
+                col_type = val.col_type,
+                offset = val.offset,
+                list = list,
+            }
+            render_episodes()
+        end
     end)
 end
 
@@ -1674,6 +1694,8 @@ local function toggle_episode_at(idx)
     local function upload_now()
         ep_debounce_timers[ep.id] = nil
         if ep_op_seq[ep.id] ~= my_seq then return end
+        local action_label = (target_type == 2) and "已看" or "未看"
+        osd(string.format("正在上传: %s EP %g → %s…", cur.title, ep.sort, action_label), 4)
 
         local function do_put()
             if ep_op_seq[ep.id] ~= my_seq then return end
@@ -1681,16 +1703,17 @@ local function toggle_episode_at(idx)
             api_request("PUT", ep_path, { type = target_type }, true, function(body, code, net_err)
                 if ep_op_seq[ep.id] ~= my_seq then return end
                 if net_err then
-                    osd(string.format("已存本地，上传失败（待同步: %d）\n%s", count_pending(), net_err), 4)
+                    osd(string.format("上传失败（待同步: %d）: %s EP %g\n%s", count_pending(), cur.title, ep.sort, net_err), 4)
                     return
                 end
                 if code >= 200 and code < 300 then
                     clear_pending_ep(ep.id)
+                    osd(string.format("上传成功: %s EP %g（%s）", cur.title, ep.sort, action_label), 3)
                     if ui.open and ui.current_ep == cur then
                         render_episodes()
                     end
                 else
-                    osd(string.format("已存本地，上传失败（待同步: %d）\n%s", count_pending(), parse_api_error(body, code)), 4)
+                    osd(string.format("上传失败（待同步: %d）: %s EP %g\n%s", count_pending(), cur.title, ep.sort, parse_api_error(body, code)), 4)
                 end
             end)
         end
@@ -1859,7 +1882,11 @@ local function pull_all_collections()
     local function step(i)
         if i > #COL_TYPES then
             ui.pulling = false
-            osd(string.format("拉取完成: 成功 %d/%d 分类", ok_count, #COL_TYPES), 4)
+            local summary = string.format("拉取完成: 成功 %d/%d 分类", ok_count, #COL_TYPES)
+            if fail_count > 0 then
+                summary = summary .. string.format("，失败 %d", fail_count)
+            end
+            osd(summary, 4)
             if ui.open and my_seq == ui.seq then
                 render_home()
             end
@@ -1879,15 +1906,108 @@ local function pull_all_collections()
     step(1)
 end
 
-local function trigger_anicli_search(name_cn, name, title, target_ep)
-    -- 优先使用中文名，适配稀饭/叽哔/七色/樱花等中文源；无中文名时回退日文原名/显示标题
-    local q = (name_cn and name_cn ~= "") and name_cn or ((name and name ~= "") and name or title or "")
-    close_uosc_menu()
-    if target_ep ~= nil and tostring(target_ep) ~= "" then
-        mp.commandv("script-message-to", "ani_cli", "search", q, tostring(target_ep))
-    else
-        mp.commandv("script-message-to", "ani_cli", "search", q)
+local function is_latin_title(s)
+    if type(s) ~= "string" then return false end
+    local t = trim(s)
+    if #t < 2 then return false end
+    return t:match("^[\32-\126]+$") ~= nil and t:match("%a") ~= nil
+end
+
+local function extract_english_alias(infobox)
+    if type(infobox) ~= "table" then return "" end
+    local explicit = nil
+    local candidates = {}
+    for _, item in ipairs(infobox) do
+        local key = tostring(item.key or "")
+        local val = item.value
+        local is_en_key = (key == "英文名" or key:lower() == "english name" or key:lower() == "english")
+        if is_en_key or key == "别名" then
+            local vals = {}
+            if type(val) == "string" then
+                table.insert(vals, val)
+            elseif type(val) == "table" then
+                for _, entry in ipairs(val) do
+                    if type(entry) == "table" and type(entry.v) == "string" then
+                        table.insert(vals, entry.v)
+                    elseif type(entry) == "string" then
+                        table.insert(vals, entry)
+                    end
+                end
+            end
+            for _, v in ipairs(vals) do
+                local t = trim(v)
+                if is_latin_title(t) then
+                    if is_en_key and not explicit then
+                        explicit = t
+                    elseif not is_en_key then
+                        table.insert(candidates, t)
+                    end
+                end
+            end
+        end
     end
+    if explicit then return explicit end
+    if #candidates == 0 then return "" end
+    -- 多个拉丁别名时优先较短的英文译名（如 "Nia Liston: The Merciless Maiden" 优于超长罗马音）
+    table.sort(candidates, function(a, b) return #a < #b end)
+    return candidates[1]
+end
+
+local function launch_anicli_search(query, target_ep, cn_query)
+    local ep_arg = (target_ep ~= nil and tostring(target_ep) ~= "") and tostring(target_ep) or ""
+    local cn_arg = (cn_query and cn_query ~= "") and cn_query or ""
+    if cn_arg ~= "" then
+        mp.commandv("script-message-to", "ani_cli", "search", query, ep_arg, cn_arg)
+    elseif ep_arg ~= "" then
+        mp.commandv("script-message-to", "ani_cli", "search", query, ep_arg)
+    else
+        mp.commandv("script-message-to", "ani_cli", "search", query)
+    end
+end
+
+local function notify_and_launch(primary, fallback, target_ep, name_cn)
+    local q = (primary and primary ~= "") and primary or fallback
+    local cn = (name_cn and name_cn ~= "") and name_cn or ""
+    if cn ~= "" and cn ~= q then
+        osd(string.format("搜番: Miruro用「%s」 / 中文源用「%s」", q, cn), 3)
+    elseif primary and primary ~= "" then
+        osd("使用英文名搜索: " .. q, 2)
+    else
+        osd("未找到英文名，使用原名搜索: " .. q, 3)
+    end
+    launch_anicli_search(q, target_ep, cn)
+end
+
+local function trigger_anicli_search(name_cn, name, title, target_ep, subject_id)
+    local fallback = (name and name ~= "") and name or ((title and title ~= "") and title or (name_cn or ""))
+    close_uosc_menu()
+
+    local sid_key = subject_id and tostring(subject_id) or nil
+    if sid_key then
+        local s = load_store()
+        local cached = s.aliases[sid_key]
+        if cached ~= nil then
+            notify_and_launch(cached, fallback, target_ep, name_cn)
+            return
+        end
+
+        osd("正在从 Bangumi 获取英文名…", 4)
+        api_request("GET", "/v0/subjects/" .. sid_key, nil, false, function(body, code, net_err)
+            local en = ""
+            if not net_err and code >= 200 and code < 300 then
+                local data = utils.parse_json(body)
+                en = extract_english_alias(data and data.infobox)
+                s.aliases[sid_key] = en
+                save_store()
+            else
+                msg.warn("获取 Bangumi 英文名失败: " .. tostring(net_err or parse_api_error(body, code)))
+            end
+            notify_and_launch(en, fallback, target_ep, name_cn)
+        end)
+        return
+    end
+
+    notify_and_launch("", fallback, target_ep, name_cn)
 end
 
 local function open_panel()
@@ -1923,7 +2043,7 @@ mp.register_script_message("menu-event", function(raw)
         return
     end
     if ev.action == "open_anicli" then
-        trigger_anicli_search(val.name_cn, val.name, val.title)
+        trigger_anicli_search(val.name_cn, val.name, val.title, nil, val.subject_id)
         return
     end
     if ev.action == "toggle_episode" and val.index then
@@ -1948,7 +2068,7 @@ mp.register_script_message("menu-event", function(raw)
         if ev.shift then
             toggle_episode_at(val.index)
         else
-            trigger_anicli_search(val.name_cn, val.name, val.title, val.ep_sort)
+            trigger_anicli_search(val.name_cn, val.name, val.title, val.ep_sort, val.subject_id)
         end
     elseif act == "toggle_episode" then
         toggle_episode_at(val.index)
@@ -1963,7 +2083,7 @@ mp.register_script_message("menu-event", function(raw)
     elseif act == "pull_all" then
         pull_all_collections()
     elseif act == "play_anicli" then
-        trigger_anicli_search(val.name_cn, val.name, val.title)
+        trigger_anicli_search(val.name_cn, val.name, val.title, nil, val.subject_id)
     elseif act == "open_url" then
         open_browser(val.url)
     elseif act == "bind_current" then

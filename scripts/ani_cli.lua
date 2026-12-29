@@ -78,6 +78,7 @@ local state = {
 local ui = {
     open = false,
     query = "",
+    cn_query = nil,
     active_tab = "all",
     tabs = {},
     sources = {},
@@ -804,11 +805,17 @@ render_search_menu = function(is_open_call)
         bind_keys[i] = tostring(i)
     end
 
+    local q_desc
+    if ui.cn_query and ui.cn_query ~= ui.query then
+        q_desc = string.format("Miru: %s / 中文源: %s", ui.query, ui.cn_query)
+    else
+        q_desc = "关键词: " .. ui.query
+    end
     local foot
     if state.target_ep and state.target_ep ~= "" then
-        foot = string.format("关键词: %s  ·  目标: 第 %s 集（回车直达播放）  ·  ←/→ 或 1-%d 切 Tab  ·  Esc 关闭", ui.query, state.target_ep, #ui.tabs)
+        foot = string.format("%s  ·  目标: 第 %s 集（回车直达播放）  ·  ←/→ 或 1-%d 切 Tab  ·  Esc 关闭", q_desc, state.target_ep, #ui.tabs)
     else
-        foot = string.format("关键词: %s  ·  ←/→ 或 1-%d 切换 Tab  ·  回车选集  ·  Esc 关闭", ui.query, #ui.tabs)
+        foot = string.format("%s  ·  ←/→ 或 1-%d 切换 Tab  ·  回车选集  ·  Esc 关闭", q_desc, #ui.tabs)
     end
     local payload = {
         title = build_menu_title(),
@@ -891,7 +898,7 @@ end
 
 mp.register_script_message("menu-event", on_menu_event)
 
-local function do_search(query, target_ep)
+local function do_search(query, target_ep, cn_query)
     if not query or query:match("^%s*$") then
         osd("关键词为空", 3)
         return
@@ -899,6 +906,7 @@ local function do_search(query, target_ep)
     state.search_seq = state.search_seq + 1
     local my_seq = state.search_seq
     state.target_ep = (target_ep and tostring(target_ep) ~= "") and tostring(target_ep) or nil
+    local cn_q = (cn_query and not cn_query:match("^%s*$")) and cn_query or nil
 
     local tabs = {}
     local sources = {}
@@ -932,6 +940,7 @@ local function do_search(query, target_ep)
     end
 
     ui.query = query
+    ui.cn_query = cn_q
     ui.tabs = tabs
     ui.sources = sources
     ui.active_tab = tabs[1].id
@@ -961,7 +970,8 @@ local function do_search(query, target_ep)
 
     for _, def in ipairs(enabled_defs) do
         local sid = def.id
-        run_helper_raw("search", { sid, query }, function(stdout, err)
+        local source_query = (sid == "miruro") and query or (cn_q or query)
+        run_helper_raw("search", { sid, source_query }, function(stdout, err)
             if err then
                 msg.error(def.label .. " 搜索失败: " .. err)
             end
@@ -1100,9 +1110,9 @@ mp.add_key_binding(opts.key_history, "history", open_history)
 mp.add_key_binding(opts.key_episodes, "episodes", open_current_episodes)
 mp.add_key_binding(opts.key_next, "next", function() step_episode(1) end)
 mp.add_key_binding(opts.key_prev, "prev", function() step_episode(-1) end)
-mp.register_script_message("search", function(query, target_ep)
+mp.register_script_message("search", function(query, target_ep, cn_query)
     if query and query ~= "" then
-        do_search(query, target_ep)
+        do_search(query, target_ep, cn_query)
     else
         open_search()
     end
