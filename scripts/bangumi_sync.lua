@@ -298,6 +298,64 @@ local function move_subject_local(subject_id, new_col_type)
     save_store()
 end
 
+local function find_local_collection_row(subject_id)
+    local s = load_store()
+    local target_sid = tonumber(subject_id)
+    for k, col_page in pairs(s.collections) do
+        if type(col_page) == "table" and type(col_page.data) == "table" then
+            for _, row in ipairs(col_page.data) do
+                local sid = tonumber(row.subject_id or (row.subject and row.subject.id))
+                if sid == target_sid then
+                    return row, tonumber(k:match("^(%d+):"))
+                end
+            end
+        end
+    end
+    return nil, nil
+end
+
+local function ensure_subject_in_local_collection(subject_id, col_type, entry, ep_status_hint, subject_hint)
+    local s = load_store()
+    local target_sid = tonumber(subject_id)
+    if not target_sid then return end
+    local existing, cur_type = find_local_collection_row(target_sid)
+    if existing then
+        if cur_type and cur_type ~= col_type then
+            move_subject_local(target_sid, col_type)
+        end
+        return
+    end
+    local dst_key = string.format("%d:0", col_type)
+    if type(s.collections[dst_key]) ~= "table" then
+        s.collections[dst_key] = { total = 0, data = {}, updated_at = os.time() }
+    end
+    if type(s.collections[dst_key].data) ~= "table" then
+        s.collections[dst_key].data = {}
+    end
+    local subj = {}
+    if type(subject_hint) == "table" then
+        subj = subject_hint
+    end
+    subj.id = tonumber(subj.id) or target_sid
+    if (not subj.name or subj.name == "") and entry and entry.name then
+        subj.name = entry.name
+    end
+    if (not subj.name_cn or subj.name_cn == "") and entry then
+        subj.name_cn = entry.name_cn or entry.title or ""
+    end
+    local new_row = {
+        subject_id = target_sid,
+        type = col_type,
+        ep_status = tonumber(ep_status_hint) or 0,
+        rate = 0,
+        subject = subj,
+    }
+    table.insert(s.collections[dst_key].data, 1, new_row)
+    s.collections[dst_key].total = (tonumber(s.collections[dst_key].total) or 0) + 1
+    update_local_collection_ep_status(target_sid)
+    save_store()
+end
+
 local function get_local_ep_map(subject_id)
     local s = load_store()
     local ep_rec = s.episodes[tostring(subject_id)]
@@ -560,7 +618,7 @@ local function get_episode_map(subject_id, callback)
     fetch_episodes(subject_id, 0, {}, callback)
 end
 
-local function ensure_watching(subject_id, callback)
+local function ensure_watching(subject_id, callback, entry)
     if not opts.set_watching or state.watching_cache[subject_id] then
         callback(true, nil)
         return
@@ -570,12 +628,18 @@ local function ensure_watching(subject_id, callback)
             callback(false, net_err)
             return
         end
+        local is_new = (code == 404)
+        local prev_ep_status = nil
+        local prev_subject = nil
         if code == 200 then
             local data = utils.parse_json(body)
             local col_type = data and tonumber(data.type)
-            -- 2=看过, 3=在看 -> 保留原有状态/评分/标签
+            prev_ep_status = data and tonumber(data.ep_status)
+            prev_subject = data and data.subject
+            -- 2=看过, 3=在看 -> 保留原有状态/评分/标签，若本地缺失则补写到对应分类
             if col_type == 2 or col_type == 3 then
                 state.watching_cache[subject_id] = true
+                ensure_subject_in_local_collection(subject_id, col_type, entry, prev_ep_status, prev_subject)
                 callback(true, nil)
                 return
             end
@@ -590,6 +654,14 @@ local function ensure_watching(subject_id, callback)
             end
             if pcode >= 200 and pcode < 300 then
                 state.watching_cache[subject_id] = true
+                -- 同步补写入本地「在看」列表（未收藏的新番直接记入，无需再手动拉取）
+                ensure_subject_in_local_collection(
+                    subject_id,
+                    3,
+                    entry,
+                    is_new and 1 or (prev_ep_status or 0),
+                    prev_subject
+                )
                 callback(true, nil)
             else
                 callback(false, parse_api_error(pbody, pcode))
@@ -702,7 +774,7 @@ local function sync_episode(is_auto)
                     osd(string.format("已存本地，上传失败（待同步: %d）\n%s", count_pending(), err), 5)
                 end
             end)
-        end)
+        end, entry)
     end)
 end
 
@@ -1515,7 +1587,7 @@ local function toggle_episode_at(idx)
                 return
             end
             do_put()
-        end)
+        end, cur)
     else
         do_put()
     end
@@ -1644,7 +1716,7 @@ local function push_pending()
                     return
                 end
                 do_put()
-            end)
+            end, { subject_id = item.subject_id, name_cn = item.title })
         else
             do_put()
         end
