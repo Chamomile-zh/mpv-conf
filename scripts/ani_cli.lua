@@ -71,6 +71,7 @@ local state = {
     ep_no = nil,
     op_seq = 0,
     search_seq = 0,
+    target_ep = nil, -- 由 Bangumi 分集页跳转时携带的目标集数，选番后直接播放该集
     pending_subs = nil, -- { media_title, en, zh } 在 file-loaded 时按轨挂载，避免 URL 中 ":" 被 sub-files 拆分
 }
 
@@ -490,9 +491,20 @@ local function select_episode(anime_id, anime_title, ep_list, default_ep)
     })
 end
 
+local function find_matching_ep(ep_list, target)
+    if not target or target == "" then return nil end
+    local target_num = tonumber(target)
+    for _, ep in ipairs(ep_list) do
+        if ep == target then return ep end
+        if target_num and tonumber(ep) == target_num then return ep end
+    end
+    return nil
+end
+
 local function fetch_episodes_and_select(anime_id, anime_title)
     local badge = SOURCE_BY_ID[provider_for_id(anime_id)].badge
     local my_op_seq = state.op_seq + 1
+    local wanted_ep = state.target_ep
     osd(string.format("正在获取集数 [%s]: %s…", badge, anime_title), 8)
     run_helper("episodes", { anime_id }, function(stdout, err)
         if err then
@@ -506,6 +518,16 @@ local function fetch_episodes_and_select(anime_id, anime_title)
             osd(string.format("[%s] 未找到可用集数\n(已返回搜索列表)", badge), 4)
             reopen_search_menu_after_fail(my_op_seq)
             return
+        end
+        if wanted_ep and wanted_ep ~= "" then
+            local matched = find_matching_ep(ep_list, wanted_ep)
+            state.target_ep = nil
+            if matched then
+                osd(string.format("自动跳转到第 %s 集", matched), 3)
+                play_episode(anime_id, anime_title, ep_list, matched)
+                return
+            end
+            osd(string.format("该源未找到第 %s 集，请手动选择", wanted_ep), 4)
         end
         select_episode(anime_id, anime_title, ep_list, state.anime_id == anime_id and state.ep_no or nil)
     end)
@@ -782,9 +804,15 @@ render_search_menu = function(is_open_call)
         bind_keys[i] = tostring(i)
     end
 
+    local foot
+    if state.target_ep and state.target_ep ~= "" then
+        foot = string.format("关键词: %s  ·  目标: 第 %s 集（回车直达播放）  ·  ←/→ 或 1-%d 切 Tab  ·  Esc 关闭", ui.query, state.target_ep, #ui.tabs)
+    else
+        foot = string.format("关键词: %s  ·  ←/→ 或 1-%d 切换 Tab  ·  回车选集  ·  Esc 关闭", ui.query, #ui.tabs)
+    end
     local payload = {
         title = build_menu_title(),
-        footnote = string.format("关键词: %s  ·  ←/→ 或 1-%d 切换 Tab  ·  回车选集  ·  Esc 关闭", ui.query, #ui.tabs),
+        footnote = foot,
         search_style = "disabled",
         bind_keys = bind_keys,
         items = items,
@@ -817,6 +845,7 @@ local function on_menu_event(raw_json)
         -- 防止旧菜单被同类型新菜单替换时迟到的 close 误把 ui.open 置为 false
         if mp.get_property("user-data/uosc/menu/type") ~= MENU_TYPE then
             ui.open = false
+            state.target_ep = nil
         end
         return
     end
@@ -862,13 +891,14 @@ end
 
 mp.register_script_message("menu-event", on_menu_event)
 
-local function do_search(query)
+local function do_search(query, target_ep)
     if not query or query:match("^%s*$") then
         osd("关键词为空", 3)
         return
     end
     state.search_seq = state.search_seq + 1
     local my_seq = state.search_seq
+    state.target_ep = (target_ep and tostring(target_ep) ~= "") and tostring(target_ep) or nil
 
     local tabs = {}
     local sources = {}
@@ -1070,9 +1100,9 @@ mp.add_key_binding(opts.key_history, "history", open_history)
 mp.add_key_binding(opts.key_episodes, "episodes", open_current_episodes)
 mp.add_key_binding(opts.key_next, "next", function() step_episode(1) end)
 mp.add_key_binding(opts.key_prev, "prev", function() step_episode(-1) end)
-mp.register_script_message("search", function(query)
+mp.register_script_message("search", function(query, target_ep)
     if query and query ~= "" then
-        do_search(query)
+        do_search(query, target_ep)
     else
         open_search()
     end
