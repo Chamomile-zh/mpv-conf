@@ -978,6 +978,10 @@ local function send_uosc_menu(data)
     data.type = PANEL_TYPE
     -- 注意: uosc 的 Menu:update 会重建 root 对象，因此每次 update-menu 也必须携带 callback
     data.callback = { "bangumi_sync", "menu-event" }
+    -- uosc 仅在 open-menu 时绑定 bind_keys，因此这里统一声明 space 供分集页切换已看/未看
+    if data.bind_keys == nil then
+        data.bind_keys = { "space" }
+    end
     if not ui.open then
         ui.open = true
         mp.commandv("script-message-to", "uosc", "open-menu", utils.format_json(data))
@@ -1158,11 +1162,50 @@ local function fetch_me(callback, force)
     end)
 end
 
+local function get_airdate_summary(subject_id, today)
+    local s = load_store()
+    local ep_rec = s.episodes[tostring(subject_id)]
+    if not ep_rec or type(ep_rec.list) ~= "table" or #ep_rec.list == 0 then
+        return nil
+    end
+    today = today or os.date("%Y-%m-%d")
+    local total = #ep_rec.list
+    local aired = 0
+    local watched = 0
+    local unwatched_aired = 0
+    local next_ep = nil
+    for _, ep in ipairs(ep_rec.list) do
+        local is_watched = (tonumber(ep.user_type) == 2)
+        if is_watched then
+            watched = watched + 1
+        end
+        local ad = ep.airdate or ""
+        if ad:match("^%d%d%d%d%-%d%d%-%d%d$") then
+            if ad <= today then
+                aired = aired + 1
+                if not is_watched then
+                    unwatched_aired = unwatched_aired + 1
+                end
+            elseif not next_ep or ad < next_ep.airdate then
+                next_ep = { sort = ep.sort, airdate = ad }
+            end
+        end
+    end
+    return {
+        total = total,
+        aired = aired,
+        watched = watched,
+        unwatched_aired = unwatched_aired,
+        next_ep = next_ep,
+    }
+end
+
 local function render_collection(col_type, offset, payload)
     local meta = COL_META[col_type] or { label = "收藏", icon = "bookmark" }
     local list = payload.data or {}
     local total = tonumber(payload.total) or #list
     local bound_id = get_bound_subject_id()
+    local today = os.date("%Y-%m-%d")
 
     local items = {}
 
@@ -1190,6 +1233,23 @@ local function render_collection(col_type, offset, payload)
                 table.insert(hints, string.format("%d/%d", ep_status, eps_total))
             elseif ep_status > 0 then
                 table.insert(hints, string.format("看到 %d 集", ep_status))
+            end
+            if col_type == 3 and sid then
+                local air = get_airdate_summary(sid, today)
+                if air and air.aired > 0 then
+                    if air.aired < air.total then
+                        if air.unwatched_aired > 0 then
+                            table.insert(hints, string.format("更至%d集 (待看%d)", air.aired, air.unwatched_aired))
+                        elseif air.next_ep then
+                            local mmdd = air.next_ep.airdate:sub(6)
+                            table.insert(hints, string.format("已追平 · %g集 %s", tonumber(air.next_ep.sort) or 0, mmdd))
+                        else
+                            table.insert(hints, string.format("已追平 (%d/%d)", air.aired, air.total))
+                        end
+                    elseif air.unwatched_aired > 0 then
+                        table.insert(hints, "已完结")
+                    end
+                end
             end
             if rate > 0 then
                 table.insert(hints, string.format("★%d", rate))
@@ -1375,10 +1435,16 @@ render_episodes = function()
         return
     end
     local meta = COL_META[cur.col_type] or { label = "列表" }
+    local today = os.date("%Y-%m-%d")
     local watched_count = 0
+    local aired_count = 0
     for _, ep in ipairs(cur.list) do
         if ep.user_type == 2 then
             watched_count = watched_count + 1
+        end
+        local ad = ep.airdate or ""
+        if ad:match("^%d%d%d%d%-%d%d%-%d%d$") and ad <= today then
+            aired_count = aired_count + 1
         end
     end
 
@@ -1404,6 +1470,8 @@ render_episodes = function()
             end
             local title = ep_num_label .. (ep.name ~= "" and (" · " .. ep.name) or "")
             local is_watched = (ep.user_type == 2)
+            local ad = ep.airdate or ""
+            local has_date = ad:match("^%d%d%d%d%-%d%d%-%d%d$") ~= nil
             local icon = "radio_button_unchecked"
             local status_hint = "未看"
             local muted = false
@@ -1417,9 +1485,18 @@ render_episodes = function()
                 icon = "cancel"
                 status_hint = "抛弃"
                 muted = true
+            elseif has_date then
+                if ad == today then
+                    status_hint = "今日播出"
+                elseif ad < today then
+                    status_hint = "已播出"
+                else
+                    status_hint = "未播出"
+                    muted = true
+                end
             end
-            if ep.airdate ~= "" then
-                status_hint = status_hint .. " · " .. ep.airdate
+            if ad ~= "" then
+                status_hint = status_hint .. " · " .. ad
             end
             if load_store().pending[tostring(ep.id)] then
                 status_hint = status_hint .. " · 待同步"
@@ -1432,7 +1509,21 @@ render_episodes = function()
                 bold = is_watched,
                 muted = muted,
                 keep_open = true,
-                value = { action = "toggle_episode", index = i },
+                value = {
+                    action = "play_episode",
+                    index = i,
+                    ep_sort = ep.sort,
+                    name_cn = cur.name_cn,
+                    name = cur.name,
+                    title = cur.title,
+                },
+                actions = {
+                    {
+                        name = "toggle_episode",
+                        icon = is_watched and "radio_button_unchecked" or "check_circle",
+                        label = is_watched and "取消已看" or "标记已看",
+                    },
+                },
             })
         end
     end
@@ -1485,10 +1576,17 @@ render_episodes = function()
         value = { action = "open_collection", col_type = cur.col_type, offset = cur.offset },
     })
 
+    local ep_title
+    if aired_count > 0 and aired_count < #cur.list then
+        ep_title = string.format("%s  (已看 %d / 已出 %d / 共 %d)", cur.title, watched_count, aired_count, #cur.list)
+    else
+        ep_title = string.format("%s  (%d/%d)", cur.title, watched_count, #cur.list)
+    end
     send_uosc_menu({
-        title = string.format("%s  (%d/%d)", cur.title, watched_count, #cur.list),
-        footnote = "本地缓存秒开 · 高亮项为已看 · 回车立即改本地并后台上传",
-        search_style = "on_demand",
+        title = ep_title,
+        footnote = "回车播放此集 · Space / Shift+Enter / 右侧按钮 切换已看 · 灰字为未播出",
+        search_style = "disabled",
+        bind_keys = { "space" },
         items = items,
     })
 end
@@ -1543,6 +1641,9 @@ local function open_episodes(val, force_refresh)
     end)
 end
 
+local ep_op_seq = {}
+local ep_debounce_timers = {}
+
 local function toggle_episode_at(idx)
     local cur = ui.current_ep
     if not cur or not cur.list[idx] then return end
@@ -1562,35 +1663,53 @@ local function toggle_episode_at(idx)
         osd("全部集数已看完！可在底部「移动分类 → 看过」", 5)
     end
 
-    local function do_put()
-        local ep_path = string.format("/v0/users/-/collections/-/episodes/%d", ep.id)
-        api_request("PUT", ep_path, { type = target_type }, true, function(body, code, net_err)
-            if net_err then
-                osd(string.format("已存本地，上传失败（待同步: %d）\n%s", count_pending(), net_err), 4)
-                return
-            end
-            if code >= 200 and code < 300 then
-                clear_pending_ep(ep.id)
-                if ui.open and ui.current_ep == cur then
-                    render_episodes()
-                end
-            else
-                osd(string.format("已存本地，上传失败（待同步: %d）\n%s", count_pending(), parse_api_error(body, code)), 4)
-            end
-        end)
+    -- 递增单集序号并做 0.4s 防抖：手滑误按再立即取消时不会发出多余/乱序请求
+    local my_seq = (ep_op_seq[ep.id] or 0) + 1
+    ep_op_seq[ep.id] = my_seq
+    if ep_debounce_timers[ep.id] then
+        ep_debounce_timers[ep.id]:kill()
+        ep_debounce_timers[ep.id] = nil
     end
 
-    if target_type == 2 then
-        ensure_watching(cur.subject_id, function(ok, col_err)
-            if not ok then
-                osd(string.format("已存本地，在看状态上传失败（待同步: %d）\n%s", count_pending(), tostring(col_err)), 4)
-                return
-            end
+    local function upload_now()
+        ep_debounce_timers[ep.id] = nil
+        if ep_op_seq[ep.id] ~= my_seq then return end
+
+        local function do_put()
+            if ep_op_seq[ep.id] ~= my_seq then return end
+            local ep_path = string.format("/v0/users/-/collections/-/episodes/%d", ep.id)
+            api_request("PUT", ep_path, { type = target_type }, true, function(body, code, net_err)
+                if ep_op_seq[ep.id] ~= my_seq then return end
+                if net_err then
+                    osd(string.format("已存本地，上传失败（待同步: %d）\n%s", count_pending(), net_err), 4)
+                    return
+                end
+                if code >= 200 and code < 300 then
+                    clear_pending_ep(ep.id)
+                    if ui.open and ui.current_ep == cur then
+                        render_episodes()
+                    end
+                else
+                    osd(string.format("已存本地，上传失败（待同步: %d）\n%s", count_pending(), parse_api_error(body, code)), 4)
+                end
+            end)
+        end
+
+        if target_type == 2 then
+            ensure_watching(cur.subject_id, function(ok, col_err)
+                if ep_op_seq[ep.id] ~= my_seq then return end
+                if not ok then
+                    osd(string.format("已存本地，在看状态上传失败（待同步: %d）\n%s", count_pending(), tostring(col_err)), 4)
+                    return
+                end
+                do_put()
+            end, cur)
+        else
             do_put()
-        end, cur)
-    else
-        do_put()
+        end
     end
+
+    ep_debounce_timers[ep.id] = mp.add_timeout(0.4, upload_now)
 end
 
 local function render_move_category()
@@ -1760,10 +1879,15 @@ local function pull_all_collections()
     step(1)
 end
 
-local function trigger_anicli_search(name_cn, name, title)
-    local q = (name and name ~= "") and name or ((name_cn and name_cn ~= "") and name_cn or title or "")
+local function trigger_anicli_search(name_cn, name, title, target_ep)
+    -- 优先使用中文名，适配稀饭/叽哔/七色/樱花等中文源；无中文名时回退日文原名/显示标题
+    local q = (name_cn and name_cn ~= "") and name_cn or ((name and name ~= "") and name or title or "")
     close_uosc_menu()
-    mp.commandv("script-message-to", "ani_cli", "search", q)
+    if target_ep ~= nil and tostring(target_ep) ~= "" then
+        mp.commandv("script-message-to", "ani_cli", "search", q, tostring(target_ep))
+    else
+        mp.commandv("script-message-to", "ani_cli", "search", q)
+    end
 end
 
 local function open_panel()
@@ -1782,6 +1906,14 @@ mp.register_script_message("menu-event", function(raw)
         ui.seq = ui.seq + 1
         return
     end
+    if ev.type == "key" then
+        if ev.id == "space" and ui.current_ep and ev.selected_item
+            and type(ev.selected_item.value) == "table"
+            and ev.selected_item.value.action == "play_episode" then
+            toggle_episode_at(ev.selected_item.value.index)
+        end
+        return
+    end
     if ev.type ~= "activate" or type(ev.value) ~= "table" then
         return
     end
@@ -1792,6 +1924,10 @@ mp.register_script_message("menu-event", function(raw)
     end
     if ev.action == "open_anicli" then
         trigger_anicli_search(val.name_cn, val.name, val.title)
+        return
+    end
+    if ev.action == "toggle_episode" and val.index then
+        toggle_episode_at(val.index)
         return
     end
     local act = val.action
@@ -1808,6 +1944,12 @@ mp.register_script_message("menu-event", function(raw)
         open_episodes(val, false)
     elseif act == "pull_episodes" then
         open_episodes(val, true)
+    elseif act == "play_episode" then
+        if ev.shift then
+            toggle_episode_at(val.index)
+        else
+            trigger_anicli_search(val.name_cn, val.name, val.title, val.ep_sort)
+        end
     elseif act == "toggle_episode" then
         toggle_episode_at(val.index)
     elseif act == "open_move_category" then
