@@ -23,6 +23,8 @@ local opts = {
     state_file = "~~/bangumi-state.json",
     timeout = 25,
     retries = 2,
+    enable_anilist = true,
+    anilist_api = "https://graphql.anilist.co",
     key_bind = "Ctrl+b",
     key_sync = "Alt+b",
     key_panel = "Shift+b",
@@ -108,7 +110,7 @@ end
 
 local function load_store()
     if store then return store end
-    store = { me = nil, collections = {}, episodes = {}, pending = {}, aliases = {} }
+    store = { me = nil, collections = {}, episodes = {}, pending = {}, aliases = {}, anilist = {} }
     local f = io.open(get_state_path(), "rb")
     if not f then return store end
     local raw = f:read("*a")
@@ -129,6 +131,9 @@ local function load_store()
         end
         if type(data.aliases) == "table" then
             store.aliases = data.aliases
+        end
+        if type(data.anilist) == "table" then
+            store.anilist = data.anilist
         end
     end
     return store
@@ -1206,6 +1211,86 @@ local function get_airdate_summary(subject_id, today)
     }
 end
 
+local function format_anilist_countdown(al)
+    if type(al) ~= "table" or not al.next_ep or not al.next_airing_at then
+        return nil
+    end
+    local diff = (tonumber(al.next_airing_at) or 0) - os.time()
+    local ep = tonumber(al.next_ep) or 0
+    if diff <= 0 then
+        return string.format("%g集已更新", ep)
+    end
+    if diff < 3600 then
+        return string.format("%g集 %d分后", ep, math.max(1, math.floor(diff / 60)))
+    end
+    if diff < 86400 then
+        return string.format("%g集 %d时%d分后", ep, math.floor(diff / 3600), math.floor((diff % 3600) / 60))
+    end
+    return string.format("%g集 %d天%d时后", ep, math.floor(diff / 86400), math.floor((diff % 86400) / 3600))
+end
+
+local function fetch_anilist_meta(search_term, subject_id, callback)
+    if not opts.enable_anilist or not search_term or trim(search_term) == "" then
+        callback(nil, "未启用 AniList 或关键词为空")
+        return
+    end
+    local gql = "query($s:String){Media(search:$s,type:ANIME){id title{english romaji native} nextAiringEpisode{episode airingAt}}}"
+    local payload = utils.format_json({
+        query = gql,
+        variables = { s = trim(search_term) },
+    })
+    mp.command_native_async({
+        name = "subprocess",
+        playback_only = false,
+        capture_stdout = true,
+        capture_stderr = true,
+        args = {
+            "curl", "-sS",
+            "--connect-timeout", "8",
+            "--max-time", "12",
+            "-X", "POST",
+            "-H", "Content-Type: application/json",
+            "-H", "Accept: application/json",
+            "-H", "User-Agent: " .. opts.user_agent,
+            "-d", payload,
+            opts.anilist_api,
+        },
+    }, function(success, result)
+        if not success or not result or result.status ~= 0 then
+            local err = first_line(result and result.stderr)
+            callback(nil, err ~= "" and err or "AniList 请求失败")
+            return
+        end
+        local parsed = utils.parse_json(result.stdout or "")
+        local media = parsed and parsed.data and parsed.data.Media
+        if type(media) ~= "table" then
+            callback(nil, "AniList 未匹配到条目")
+            return
+        end
+        local t = media.title or {}
+        local next_air = media.nextAiringEpisode or {}
+        local rec = {
+            id = tonumber(media.id),
+            english = (type(t.english) == "string") and t.english or "",
+            romaji = (type(t.romaji) == "string") and t.romaji or "",
+            next_ep = tonumber(next_air.episode),
+            next_airing_at = tonumber(next_air.airingAt),
+            updated_at = os.time(),
+        }
+        if subject_id then
+            local s = load_store()
+            local sid_key = tostring(subject_id)
+            s.anilist[sid_key] = rec
+            local best = (rec.english ~= "") and rec.english or rec.romaji
+            if best ~= "" then
+                s.aliases[sid_key] = best
+            end
+            save_store()
+        end
+        callback(rec, nil)
+    end)
+end
+
 local function render_collection(col_type, offset, payload)
     local meta = COL_META[col_type] or { label = "收藏", icon = "bookmark" }
     local list = payload.data or {}
@@ -1241,11 +1326,14 @@ local function render_collection(col_type, offset, payload)
                 table.insert(hints, string.format("看到 %d 集", ep_status))
             end
             if col_type == 3 and sid then
+                local al_cd = format_anilist_countdown(load_store().anilist[tostring(sid)])
                 local air = get_airdate_summary(sid, today)
                 if air and air.aired > 0 then
                     if air.aired < air.total then
                         if air.unwatched_aired > 0 then
                             table.insert(hints, string.format("更至%d集 (待看%d)", air.aired, air.unwatched_aired))
+                        elseif al_cd then
+                            table.insert(hints, "已追平 · " .. al_cd)
                         elseif air.next_ep then
                             local mmdd = air.next_ep.airdate:sub(6)
                             table.insert(hints, string.format("已追平 · %g集 %s", tonumber(air.next_ep.sort) or 0, mmdd))
@@ -1255,6 +1343,8 @@ local function render_collection(col_type, offset, payload)
                     elseif air.unwatched_aired > 0 then
                         table.insert(hints, "已完结")
                     end
+                elseif al_cd then
+                    table.insert(hints, al_cd)
                 end
             end
             if rate > 0 then
@@ -1572,6 +1662,23 @@ render_episodes = function()
             offset = cur.offset,
         },
     })
+    if opts.enable_anilist then
+        local al = load_store().anilist[tostring(cur.subject_id)]
+        local al_hint = format_anilist_countdown(al) or (al and al.english ~= "" and al.english or "英文名 + 倒计时")
+        table.insert(items, {
+            title = "从 AniList 刷新英文名与倒计时",
+            hint = al_hint,
+            icon = "schedule",
+            keep_open = true,
+            value = {
+                action = "refresh_anilist",
+                subject_id = cur.subject_id,
+                name = cur.name,
+                name_cn = cur.name_cn,
+                title = cur.title,
+            },
+        })
+    end
     table.insert(items, {
         title = "在 ani-cli 搜索播放此番",
         icon = "play_arrow",
@@ -1991,19 +2098,40 @@ local function trigger_anicli_search(name_cn, name, title, target_ep, subject_id
             return
         end
 
-        osd("正在从 Bangumi 获取英文名…", 4)
-        api_request("GET", "/v0/subjects/" .. sid_key, nil, false, function(body, code, net_err)
-            local en = ""
-            if not net_err and code >= 200 and code < 300 then
-                local data = utils.parse_json(body)
-                en = extract_english_alias(data and data.infobox)
-                s.aliases[sid_key] = en
-                save_store()
-            else
-                msg.warn("获取 Bangumi 英文名失败: " .. tostring(net_err or parse_api_error(body, code)))
-            end
-            notify_and_launch(en, fallback, target_ep, name_cn)
-        end)
+        local function fallback_to_bangumi()
+            osd("正在从 Bangumi 获取英文名…", 4)
+            api_request("GET", "/v0/subjects/" .. sid_key, nil, false, function(body, code, net_err)
+                local en = ""
+                if not net_err and code >= 200 and code < 300 then
+                    local data = utils.parse_json(body)
+                    en = extract_english_alias(data and data.infobox)
+                    s.aliases[sid_key] = en
+                    save_store()
+                else
+                    msg.warn("获取 Bangumi 英文名失败: " .. tostring(net_err or parse_api_error(body, code)))
+                end
+                notify_and_launch(en, fallback, target_ep, name_cn)
+            end)
+        end
+
+        if opts.enable_anilist then
+            osd("正在从 AniList 获取英文名…", 4)
+            fetch_anilist_meta(fallback, subject_id, function(rec, al_err)
+                if rec then
+                    local best = (rec.english ~= "") and rec.english or rec.romaji
+                    if best ~= "" then
+                        notify_and_launch(best, fallback, target_ep, name_cn)
+                        return
+                    end
+                else
+                    msg.warn("AniList 查询失败，回退 Bangumi: " .. tostring(al_err))
+                end
+                fallback_to_bangumi()
+            end)
+            return
+        end
+
+        fallback_to_bangumi()
         return
     end
 
@@ -2082,6 +2210,21 @@ mp.register_script_message("menu-event", function(raw)
         push_pending()
     elseif act == "pull_all" then
         pull_all_collections()
+    elseif act == "refresh_anilist" then
+        local q = (val.name and val.name ~= "") and val.name or ((val.title and val.title ~= "") and val.title or val.name_cn)
+        osd("正在从 AniList 刷新英文名与倒计时…", 4)
+        fetch_anilist_meta(q, val.subject_id, function(rec, err)
+            if err or not rec then
+                osd("AniList 刷新失败: " .. tostring(err or "未知错误"), 4)
+                return
+            end
+            local label = (rec.english ~= "") and rec.english or (rec.romaji ~= "" and rec.romaji or "无英文名")
+            local cd = format_anilist_countdown(rec)
+            osd("AniList 已更新: " .. label .. (cd and ("\n" .. cd) or ""), 4)
+            if ui.open and ui.current_ep and ui.current_ep.subject_id == val.subject_id then
+                render_episodes()
+            end
+        end)
     elseif act == "play_anicli" then
         trigger_anicli_search(val.name_cn, val.name, val.title, nil, val.subject_id)
     elseif act == "open_url" then

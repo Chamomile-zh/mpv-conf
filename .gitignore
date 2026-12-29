@@ -2,6 +2,8 @@
 memo-history.jsonl
 bangumi-cache.json
 bangumi-state.json
+anilist-cache.json
+anilist-state.json
 watch_later/
 cache/
 *.log
@@ -10,6 +12,7 @@ cache/
 
 # Local secrets / tokens
 script-opts/bangumi.conf
+script-opts/anilist.conf
 script-opts/zh_sub.conf
 
 # OS metadata
